@@ -11,7 +11,7 @@ export interface RedactorOptions {
 
 const AUTH_HEADER_RE = /Authorization["']?\s*[:=]\s*["']?[A-Za-z0-9_-]+\s+[^\s"',}]+/gi;
 const GENERIC_WIN_USER_PATH_RE =
-  /(?:file:\/\/\/)?[A-Za-z]:(?:\\+|\/+)Users(?:\\+|\/+)[^\\/\s"']+/gi;
+  /(?:file:\/\/\/|(?<![A-Za-z0-9_]))[A-Za-z]:(?:\\+|\/+)Users(?:\\+|\/+)[^\\/\s"']+/gi;
 const GENERIC_MAC_USER_PATH_RE = /(?:file:\/\/)?\/Users\/[^/\s"']+/g;
 const GENERIC_LINUX_USER_PATH_RE = /(?:file:\/\/)?\/home\/[^/\s"']+/g;
 
