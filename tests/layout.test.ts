@@ -4,6 +4,11 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  captureWireMetadata,
+  detectLayout,
+  isWhitelistedRpgmDataFile,
+} from '../src/rpgm/layout.js';
+import {
   assertContainedPath,
   computeGameHash,
   normalizeGameDir,
@@ -205,4 +210,147 @@ describe('assertContainedPath', () => {
       expect(((caught as Error & { cause?: NodeJS.ErrnoException }).cause)?.code).toBe('ENOENT');
     }
   );
+});
+
+describe('isWhitelistedRpgmDataFile', () => {
+  it('accepts all 11 static DB JSON files and Map<digits>.json', () => {
+    const valid = [
+      'System.json',
+      'Actors.json',
+      'Classes.json',
+      'Skills.json',
+      'Items.json',
+      'Weapons.json',
+      'Armors.json',
+      'Enemies.json',
+      'States.json',
+      'CommonEvents.json',
+      'Troops.json',
+      'Map001.json',
+      'Map1.json',
+      'Map9999.json',
+    ];
+    for (const name of valid) {
+      expect(isWhitelistedRpgmDataFile(name), name).toBe(true);
+    }
+  });
+
+  it('rejects traversal, separators, drive prefixes, dot-segments, NUL bytes, and non-whitelisted files', () => {
+    const invalid = [
+      '../package.json',
+      'sub/System.json',
+      'sub\\System.json',
+      'C:System.json',
+      '.',
+      '..',
+      'Map.json',
+      'System.json\0',
+      'evil.js',
+      'Animations.json',
+      'Tilesets.json',
+      'MapInfos.json',
+      'CustomPlugin.json',
+      '',
+    ];
+    for (const name of invalid) {
+      expect(isWhitelistedRpgmDataFile(name), name).toBe(false);
+    }
+  });
+});
+
+describe('detectLayout', () => {
+  it('detects MV www/data layout, filters non-whitelisted files, and ignores non-regular entries', async () => {
+    const gameDir = await makeTempDir('rpgm-mv-');
+    const dataDir = path.join(gameDir, 'www', 'data');
+    await fs.mkdir(dataDir, { recursive: true });
+
+    await fs.writeFile(path.join(dataDir, 'System.json'), '{}', 'utf8');
+    await fs.writeFile(path.join(dataDir, 'Actors.json'), '[]', 'utf8');
+    await fs.writeFile(path.join(dataDir, 'Map002.json'), '{}', 'utf8');
+    await fs.writeFile(path.join(dataDir, 'Animations.json'), '[]', 'utf8');
+    await fs.writeFile(path.join(dataDir, 'MapInfos.json'), '[]', 'utf8');
+    await fs.writeFile(path.join(dataDir, 'CustomPlugin.json'), '{}', 'utf8');
+    // Directory masquerading as a whitelisted Map file must be ignored
+    await fs.mkdir(path.join(dataDir, 'Map001.json'));
+
+    const detected = await detectLayout(gameDir);
+    expect(detected.layout).toBe('www/data');
+    expect(detected.dataDir).toBe(await fs.realpath(dataDir));
+    expect(detected.files).toEqual(['Actors.json', 'Map002.json', 'System.json']);
+  });
+
+  it('detects MZ/MV data layout and ignores non-whitelisted files', async () => {
+    const gameDir = await makeTempDir('rpgm-mz-');
+    const dataDir = path.join(gameDir, 'data');
+    await fs.mkdir(dataDir, { recursive: true });
+
+    await fs.writeFile(path.join(dataDir, 'System.json'), '{}', 'utf8');
+    await fs.writeFile(path.join(dataDir, 'Map001.json'), '{}', 'utf8');
+    await fs.writeFile(path.join(dataDir, 'Tilesets.json'), '[]', 'utf8');
+
+    const detected = await detectLayout(gameDir);
+    expect(detected.layout).toBe('data');
+    expect(detected.dataDir).toBe(await fs.realpath(dataDir));
+    expect(detected.files).toEqual(['Map001.json', 'System.json']);
+  });
+
+  it('rejects escaping symlinked data directory', async () => {
+    const base = await makeTempDir('rpgm-symlink-layout-');
+    const gameDir = path.join(base, 'game');
+    const outsideData = path.join(base, 'outside-data');
+    await fs.mkdir(gameDir, { recursive: true });
+    await fs.mkdir(outsideData, { recursive: true });
+    await fs.writeFile(path.join(outsideData, 'System.json'), '{}', 'utf8');
+
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    await fs.symlink(outsideData, path.join(gameDir, 'data'), linkType);
+
+    await expect(detectLayout(gameDir)).rejects.toThrow(/escapes/i);
+  });
+
+  it('throws when neither www/data/System.json nor data/System.json exists', async () => {
+    const emptyDir = await makeTempDir('rpgm-empty-');
+    await expect(detectLayout(emptyDir)).rejects.toThrow(/not found/i);
+  });
+});
+
+describe('captureWireMetadata', () => {
+  it('captures UTF-8 BOM, CRLF line endings, and 2-space indent', () => {
+    const buf = Buffer.concat([
+      Buffer.from([0xef, 0xbb, 0xbf]),
+      Buffer.from('{\r\n  "gameTitle": "Test"\r\n}\r\n', 'utf8'),
+    ]);
+    expect(captureWireMetadata(buf)).toEqual({
+      hasBom: true,
+      lineEnding: '\r\n',
+      indent: 2,
+    });
+  });
+
+  it('captures LF line endings without BOM and 4-space indent', () => {
+    const buf = Buffer.from('{\n    "gameTitle": "Test"\n}\n', 'utf8');
+    expect(captureWireMetadata(buf)).toEqual({
+      hasBom: false,
+      lineEnding: '\n',
+      indent: 4,
+    });
+  });
+
+  it('captures minified single-line JSON as LF with null indent', () => {
+    const buf = Buffer.from('{"gameTitle":"Test"}', 'utf8');
+    expect(captureWireMetadata(buf)).toEqual({
+      hasBom: false,
+      lineEnding: '\n',
+      indent: null,
+    });
+  });
+
+  it('captures compact per-row multiline JSON as null indent', () => {
+    const buf = Buffer.from('[\r\nnull,\r\n{"id":1,"name":"Harold"}\r\n]\r\n', 'utf8');
+    expect(captureWireMetadata(buf)).toEqual({
+      hasBom: false,
+      lineEnding: '\r\n',
+      indent: null,
+    });
+  });
 });
