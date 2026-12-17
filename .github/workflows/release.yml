@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build bundle and deterministic ZIP
+        run: pnpm run build
+
+      - name: Run tests and typecheck
+        run: pnpm test && pnpm run typecheck
+
+      - name: Verify ZIP SHA-256 matches registry manifest
+        run: |
+          node --input-type=module -e "
+            import assert from 'node:assert/strict';
+            import crypto from 'node:crypto';
+            import fs from 'node:fs';
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            const zipPath = 'dist/rpgm-pretranslator-v' + pkg.version + '.zip';
+            const actualSha = crypto.createHash('sha256').update(fs.readFileSync(zipPath)).digest('hex');
+            const reg = JSON.parse(fs.readFileSync('registry/rpgm-pretranslator.json', 'utf8'));
+            assert.strictEqual(actualSha, reg.variants[0].sha256, 'Built ZIP SHA-256 does not match registry/rpgm-pretranslator.json');
+            console.log('Verified SHA-256 parity:', actualSha);
+          "
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          ZIP="dist/rpgm-pretranslator-v${VERSION}.zip"
+          gh release create "v${VERSION}" "${ZIP}" "${ZIP}.sha256" --generate-notes

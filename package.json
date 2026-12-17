@@ -8,11 +8,13 @@
   },
   "packageManager": "pnpm@12.27.0",
   "scripts": {
+    "build": "node scripts/build.mjs",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
     "@types/node": "26.6.11",
+    "esbuild": "^0.25.0",
     "typescript": "7.0.2",
     "vitest": "5.1.2"
   }
