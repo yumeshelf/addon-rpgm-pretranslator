@@ -1,0 +1,37 @@
+export type ProviderId = 'openai' | 'google-gtx' | 'deepl';
+
+export type ProviderBatchResult =
+  | { readonly status: 'ok'; readonly translations: readonly string[] }
+  | { readonly status: 'bisect'; readonly reason: string };
+
+export type ProviderErrorCode =
+  | 'AUTH'
+  | 'RATE_LIMIT'
+  | 'TRANSIENT'
+  | 'BAD_REQUEST'
+  | 'SSRF_BLOCKED'
+  | 'TIMEOUT';
+
+export class ProviderError extends Error {
+  constructor(
+    message: string,
+    public readonly code: ProviderErrorCode,
+    public readonly retryable: boolean,
+    public readonly retryAfterMs?: number,
+    options?: { readonly cause?: unknown }
+  ) {
+    super(message, options);
+    this.name = 'ProviderError';
+  }
+}
+
+export interface TranslationProvider {
+  readonly id: ProviderId;
+  readonly maxItemsPerBatch: number;
+  readonly maxCharsPerBatch: number;
+  readonly interChunkDelayMs?: number;
+  translateBatch(
+    items: readonly string[],
+    options: { readonly targetLang: string; readonly signal?: AbortSignal }
+  ): Promise<ProviderBatchResult>;
+}
