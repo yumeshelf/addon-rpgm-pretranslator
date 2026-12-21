@@ -1,7 +1,9 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { normalizeSourceLang, sanitizeTargetLangSegment } from '../utils/lang.js';
 import { assertContainedPath, computeGameHash } from '../utils/path-safety.js';
+import { FORBIDDEN_KEYS } from '../utils/validation.js';
 import { sha256Hex, writeFileAtomic } from './atomic-fs.js';
 
 export type TranslationCacheKeyInput =
@@ -17,6 +19,7 @@ export interface TranslationCacheOptions {
   readonly addonDataDir: string;
   readonly gameDir: string;
   readonly targetLang: string;
+  readonly sourceLang?: string;
   readonly keyInput: TranslationCacheKeyInput;
   readonly writeAtomicFn?: typeof writeFileAtomic;
   readonly flushMinIntervalMs?: number;
@@ -29,8 +32,6 @@ export type ClearCacheOptions =
   | { readonly scope: 'this-game'; readonly gameDir: string; readonly signal?: AbortSignal }
   | { readonly scope: 'all'; readonly signal?: AbortSignal };
 
-const TARGET_LANG_RE = /^[A-Za-z0-9_-]{2,16}$/;
-const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 const DEFAULT_FLUSH_MIN_INTERVAL_MS = 10_000;
 const DEFAULT_FLUSH_MIN_DIRTY_ENTRIES = 250;
 
@@ -77,9 +78,8 @@ export class TranslationCache {
   private inFlightFlush: Promise<void> | null = null;
 
   constructor(options: TranslationCacheOptions) {
-    if (!TARGET_LANG_RE.test(options.targetLang)) {
-      throw new RangeError(`Invalid targetLang for cache key: ${options.targetLang}`);
-    }
+    const safeTargetLang = sanitizeTargetLangSegment(options.targetLang);
+    const safeSourceLang = normalizeSourceLang(options.sourceLang);
 
     const flushMinIntervalMs = options.flushMinIntervalMs ?? DEFAULT_FLUSH_MIN_INTERVAL_MS;
     if (!Number.isFinite(flushMinIntervalMs) || flushMinIntervalMs < 0) {
@@ -105,8 +105,10 @@ export class TranslationCache {
 
     const gameHash = computeGameHash(options.gameDir);
     const modelHash = computeModelHash(options.keyInput);
-    const safeTargetLang = options.targetLang.toLowerCase();
-    const fileName = `${options.keyInput.provider}-${modelHash}-${safeTargetLang}.json`;
+    const fileName =
+      safeSourceLang === 'auto'
+        ? `${options.keyInput.provider}-${modelHash}-${safeTargetLang}.json`
+        : `${options.keyInput.provider}-${modelHash}-${safeTargetLang}.src-${safeSourceLang}.json`;
     this.cachePath = path.join(this.addonDataDir, 'cache', gameHash, fileName);
 
     this.lastFlushCompletedAt = this.nowFn();

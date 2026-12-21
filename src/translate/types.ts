@@ -32,6 +32,10 @@ export interface TranslationProvider {
   readonly interChunkDelayMs?: number;
   translateBatch(
     items: readonly string[],
-    options: { readonly targetLang: string; readonly signal?: AbortSignal }
+    options: {
+      readonly targetLang: string;
+      readonly sourceLang?: string;
+      readonly signal?: AbortSignal;
+    }
   ): Promise<ProviderBatchResult>;
 }

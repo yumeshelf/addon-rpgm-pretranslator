@@ -25,6 +25,7 @@ export interface TranslationPipelineDeps {
   readonly provider: TranslationProvider;
   readonly cache: TranslationCache;
   readonly targetLang: string;
+  readonly sourceLang?: string;
   readonly concurrency: number;
   readonly signal?: AbortSignal;
   readonly onProgress?: (stats: TranslationPipelineResult['stats']) => void;
@@ -197,7 +198,11 @@ export async function runTranslationPipeline(
 
     const result = await deps.provider.translateBatch(
       chunk.map((item) => item.text),
-      { targetLang: deps.targetLang, signal: internalController.signal }
+      {
+        targetLang: deps.targetLang,
+        sourceLang: deps.sourceLang,
+        signal: internalController.signal,
+      }
     );
 
     if (internalController.signal.aborted) return;
