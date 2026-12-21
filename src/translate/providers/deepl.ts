@@ -1,3 +1,4 @@
+import { normalizeSourceLang } from '../../utils/lang.js';
 import { createSecretRedactor } from '../../utils/secret-redactor.js';
 import { validateProviderBaseUrl } from '../endpoint-guard.js';
 import { fetchTextWithRetry, throwIfHttpError, type ProviderHttpOptions } from '../retry.js';
@@ -46,16 +47,29 @@ export class DeepLProvider implements TranslationProvider {
 
   async translateBatch(
     items: readonly string[],
-    options: { readonly targetLang: string; readonly signal?: AbortSignal }
+    options: {
+      readonly targetLang: string;
+      readonly sourceLang?: string;
+      readonly signal?: AbortSignal;
+    }
   ): Promise<ProviderBatchResult> {
+    const safeSourceLang = normalizeSourceLang(options.sourceLang);
     if (items.length === 0) {
       return { status: 'ok', translations: [] };
     }
 
-    const body = JSON.stringify({
+    const bodyObj: Record<string, unknown> = {
       text: items,
       target_lang: options.targetLang.toUpperCase(),
-    });
+    };
+    if (safeSourceLang !== 'auto') {
+      const baseSourceLang = safeSourceLang.split(/[-_]/)[0].toUpperCase();
+      if (baseSourceLang.length === 0) {
+        throw new RangeError(`Invalid sourceLang "${String(options.sourceLang)}" for DeepL`);
+      }
+      bodyObj['source_lang'] = baseSourceLang;
+    }
+    const body = JSON.stringify(bodyObj);
 
     return fetchTextWithRetry<ProviderBatchResult>(
       `${this.normalizedBaseUrl}/v2/translate`,

@@ -1,3 +1,4 @@
+import { normalizeSourceLang } from '../../utils/lang.js';
 import { createSecretRedactor } from '../../utils/secret-redactor.js';
 import { isLoopbackEndpoint, validateProviderBaseUrl } from '../endpoint-guard.js';
 import { fetchTextWithRetry, throwIfHttpError, type ProviderHttpOptions } from '../retry.js';
@@ -7,7 +8,7 @@ import {
   type TranslationProvider,
 } from '../types.js';
 
-export const OPENAI_PROMPT_VERSION = 'v1';
+export const OPENAI_PROMPT_VERSION = 'v2';
 export const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1';
 export const DEFAULT_OPENAI_MODEL = 'gpt-4o-mini';
 
@@ -122,8 +123,13 @@ export class OpenAICompatibleProvider implements TranslationProvider {
 
   async translateBatch(
     items: readonly string[],
-    options: { readonly targetLang: string; readonly signal?: AbortSignal }
+    options: {
+      readonly targetLang: string;
+      readonly sourceLang?: string;
+      readonly signal?: AbortSignal;
+    }
   ): Promise<ProviderBatchResult> {
+    const safeSourceLang = normalizeSourceLang(options.sourceLang);
     if (items.length === 0) {
       return { status: 'ok', translations: [] };
     }
@@ -135,10 +141,14 @@ export class OpenAICompatibleProvider implements TranslationProvider {
       headers['Authorization'] = `Bearer ${this.apiKey}`;
     }
 
-    const userPayload = JSON.stringify({
+    const userPayloadObj: Record<string, unknown> = {
       targetLang: options.targetLang,
       items: items.map((text, id) => ({ id, text })),
-    });
+    };
+    if (safeSourceLang !== 'auto') {
+      userPayloadObj['sourceLang'] = safeSourceLang;
+    }
+    const userPayload = JSON.stringify(userPayloadObj);
 
     const body = JSON.stringify({
       model: this.model,

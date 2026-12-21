@@ -1,3 +1,4 @@
+import { normalizeSourceLang } from '../../utils/lang.js';
 import { createSecretRedactor } from '../../utils/secret-redactor.js';
 import { cancellableSleep } from '../../utils/sleep.js';
 import { fetchTextWithRetry, throwIfHttpError, type ProviderHttpOptions } from '../retry.js';
@@ -113,8 +114,13 @@ export class GoogleGtxProvider implements TranslationProvider {
 
   async translateBatch(
     items: readonly string[],
-    options: { readonly targetLang: string; readonly signal?: AbortSignal }
+    options: {
+      readonly targetLang: string;
+      readonly sourceLang?: string;
+      readonly signal?: AbortSignal;
+    }
   ): Promise<ProviderBatchResult> {
+    const safeSourceLang = normalizeSourceLang(options.sourceLang);
     if (items.length === 0) {
       return { status: 'ok', translations: [] };
     }
@@ -130,7 +136,7 @@ export class GoogleGtxProvider implements TranslationProvider {
 
       const subItems = subRequests[i];
       const joined = subItems.length === 1 ? subItems[0] : subItems.join('\n');
-      const url = `${GOOGLE_GTX_ENDPOINT}?client=gtx&sl=auto&tl=${encodeURIComponent(options.targetLang)}&dt=t&q=${encodeURIComponent(joined)}`;
+      const url = `${GOOGLE_GTX_ENDPOINT}?client=gtx&sl=${encodeURIComponent(safeSourceLang)}&tl=${encodeURIComponent(options.targetLang)}&dt=t&q=${encodeURIComponent(joined)}`;
 
       const subResult = await fetchTextWithRetry<ProviderBatchResult>(
         url,

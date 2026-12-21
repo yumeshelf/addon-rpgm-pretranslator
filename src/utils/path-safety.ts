@@ -4,7 +4,7 @@ import * as path from 'node:path';
 
 export type RealpathFn = (targetPath: string) => Promise<string>;
 
-function isEnoent(err: unknown): boolean {
+export function isEnoent(err: unknown): boolean {
   return (
     typeof err === 'object' &&
     err !== null &&

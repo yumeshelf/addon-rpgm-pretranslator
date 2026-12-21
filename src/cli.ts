@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { runClearCacheAction, runRestoreAction, runTranslateAction } from './actions.js';
+import { runTranslateAction } from './actions.js';
 import { CliUsageError, parseCliArgs, type CliVerbosity } from './cli-args.js';
 import { createProgressReporter } from './progress.js';
 import { createSecretRedactor } from './utils/secret-redactor.js';
@@ -165,18 +165,13 @@ async function runMain(
 
     // Merge/extend (never overwrite) pre-parse secrets and sensitive paths
     const mergedSecrets = [...baseSecrets];
-    if (command.kind === 'translate') {
-      if (command.providerConfig.provider === 'openai' && command.providerConfig.apiKey) {
-        mergedSecrets.push(command.providerConfig.apiKey);
-      } else if (command.providerConfig.provider === 'deepl') {
-        mergedSecrets.push(command.providerConfig.apiKey);
-      }
+    if (command.providerConfig.provider === 'openai' && command.providerConfig.apiKey) {
+      mergedSecrets.push(command.providerConfig.apiKey);
+    } else if (command.providerConfig.provider === 'deepl') {
+      mergedSecrets.push(command.providerConfig.apiKey);
     }
 
-    const mergedPaths = [...basePaths, command.addonDataDir];
-    if (command.gameDir !== undefined) {
-      mergedPaths.push(command.gameDir);
-    }
+    const mergedPaths = [...basePaths, command.addonDataDir, command.gameDir];
 
     const activeRedact = createSecretRedactor({
       secrets: mergedSecrets,
@@ -186,13 +181,7 @@ async function runMain(
 
     const progress = createProgressReporter({ redact: activeRedact });
 
-    if (command.kind === 'translate') {
-      await runTranslateAction(command, { progress, signal: abortController.signal });
-    } else if (command.kind === 'restore') {
-      await runRestoreAction(command, { progress, signal: abortController.signal });
-    } else {
-      await runClearCacheAction(command, { progress, signal: abortController.signal });
-    }
+    await runTranslateAction(command, { progress, signal: abortController.signal });
 
     process.exitCode = 0;
   } catch (err) {

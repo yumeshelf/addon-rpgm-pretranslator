@@ -2,13 +2,15 @@ import { createHash, randomBytes } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import { cancellableSleep } from '../utils/sleep.js';
 
-export interface WriteFileAtomicOptions {
+export interface RenameWithRetryOptions {
   readonly signal?: AbortSignal;
   readonly maxRenameAttempts?: number;
   readonly retryDelayMs?: number;
   readonly sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly renameFn?: (oldPath: string, newPath: string) => Promise<void>;
 }
+
+export type WriteFileAtomicOptions = RenameWithRetryOptions;
 
 const RETRYABLE_RENAME_CODES: ReadonlySet<string> = new Set(['EBUSY', 'EPERM', 'EACCES']);
 
@@ -28,6 +30,45 @@ export function sha256Hex(data: Buffer | string): string {
 }
 
 /**
+ * Renames `oldPath` to `newPath` with bounded linear-backoff retry on transient
+ * Windows `EBUSY`/`EPERM`/`EACCES` lock errors.
+ */
+export async function renameWithRetry(
+  oldPath: string,
+  newPath: string,
+  options?: RenameWithRetryOptions
+): Promise<void> {
+  const signal = options?.signal;
+  const maxRenameAttempts = options?.maxRenameAttempts ?? 5;
+  const retryDelayMs = options?.retryDelayMs ?? 50;
+  if (!Number.isInteger(maxRenameAttempts) || maxRenameAttempts < 1) {
+    throw new RangeError(
+      `maxRenameAttempts must be a positive integer >= 1 (got ${String(maxRenameAttempts)})`
+    );
+  }
+  if (!Number.isFinite(retryDelayMs) || retryDelayMs < 0) {
+    throw new RangeError(
+      `retryDelayMs must be a finite number >= 0 (got ${String(retryDelayMs)})`
+    );
+  }
+  const sleepFn = options?.sleepFn ?? cancellableSleep;
+  const renameFn = options?.renameFn ?? fs.rename;
+
+  for (let attempt = 1; attempt <= maxRenameAttempts; attempt++) {
+    signal?.throwIfAborted();
+    try {
+      await renameFn(oldPath, newPath);
+      return;
+    } catch (err) {
+      if (attempt >= maxRenameAttempts || !isRetryableRenameError(err)) {
+        throw err;
+      }
+      await sleepFn(retryDelayMs * attempt, signal);
+    }
+  }
+}
+
+/**
  * Atomically writes `data` to `targetPath` via a unique sibling `.tmp` file
  * opened with `wx`, fsynced before close, and renamed with bounded retry on
  * transient Windows `EBUSY`/`EPERM`/`EACCES` lock errors.
@@ -42,8 +83,16 @@ export async function writeFileAtomic(
 
   const maxRenameAttempts = options?.maxRenameAttempts ?? 5;
   const retryDelayMs = options?.retryDelayMs ?? 50;
-  const sleepFn = options?.sleepFn ?? cancellableSleep;
-  const renameFn = options?.renameFn ?? fs.rename;
+  if (!Number.isInteger(maxRenameAttempts) || maxRenameAttempts < 1) {
+    throw new RangeError(
+      `maxRenameAttempts must be a positive integer >= 1 (got ${String(maxRenameAttempts)})`
+    );
+  }
+  if (!Number.isFinite(retryDelayMs) || retryDelayMs < 0) {
+    throw new RangeError(
+      `retryDelayMs must be a finite number >= 0 (got ${String(retryDelayMs)})`
+    );
+  }
 
   const tmpPath = `${targetPath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   let handle: fs.FileHandle | null = null;
@@ -61,19 +110,14 @@ export async function writeFileAtomic(
     await handle.close();
     handle = null;
 
-    for (let attempt = 1; attempt <= maxRenameAttempts; attempt++) {
-      signal?.throwIfAborted();
-      try {
-        await renameFn(tmpPath, targetPath);
-        renamed = true;
-        return;
-      } catch (err) {
-        if (attempt >= maxRenameAttempts || !isRetryableRenameError(err)) {
-          throw err;
-        }
-        await sleepFn(retryDelayMs * attempt, signal);
-      }
-    }
+    await renameWithRetry(tmpPath, targetPath, {
+      signal,
+      maxRenameAttempts,
+      retryDelayMs,
+      sleepFn: options?.sleepFn,
+      renameFn: options?.renameFn,
+    });
+    renamed = true;
   } finally {
     if (handle !== null) {
       await handle.close().catch(() => {});

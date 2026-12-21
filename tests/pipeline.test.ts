@@ -1049,4 +1049,36 @@ describe('runTranslationPipeline throttled cache flushing, counter invariants & 
     expect(progressEvents).toEqual([{ total: 3, completed: 0, cached: 3, warnings: 0 }]);
     expect(result.stats).toEqual({ total: 3, completed: 0, cached: 3, warnings: 0 });
   });
+
+  it('forwards explicit and omitted sourceLang to provider.translateBatch', async () => {
+    const { cache } = await makeCache();
+    const { provider, translateBatch } = makeMockProvider(async (items) => ({
+      status: 'ok',
+      translations: items.map((s) => `${s}-en`),
+    }));
+
+    await runTranslationPipeline([makeItem('こんにちは')], {
+      provider,
+      cache,
+      targetLang: 'en',
+      sourceLang: 'ja-JP',
+      concurrency: 1,
+    });
+    expect(translateBatch.mock.calls[0][1].sourceLang).toBe('ja-JP');
+
+    const { cache: cache2 } = await makeCache();
+    const { provider: provider2, translateBatch: translateBatch2 } = makeMockProvider(
+      async (items) => ({
+        status: 'ok',
+        translations: items.map((s) => `${s}-en`),
+      })
+    );
+    await runTranslationPipeline([makeItem('こんばんは')], {
+      provider: provider2,
+      cache: cache2,
+      targetLang: 'en',
+      concurrency: 1,
+    });
+    expect(translateBatch2.mock.calls[0][1].sourceLang).toBeUndefined();
+  });
 });

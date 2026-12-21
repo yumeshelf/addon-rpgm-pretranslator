@@ -1,8 +1,31 @@
+import type { Stats } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { assertContainedPath } from '../utils/path-safety.js';
 
-export type RpgmLayoutKind = 'data' | 'www/data';
+export type RpgmLayoutKind = 'data' | 'www/data' | 'bin/data' | 'bin/www/data';
+
+export const RPGM_CONTENT_ROOTS: Readonly<Record<RpgmLayoutKind, readonly string[]>> = {
+  'www/data': ['www'],
+  data: [],
+  'bin/www/data': ['bin', 'www'],
+  'bin/data': ['bin'],
+};
+
+const LAYOUT_PROBE_ORDER: readonly RpgmLayoutKind[] = [
+  'www/data',
+  'data',
+  'bin/www/data',
+  'bin/data',
+];
+
+export function resolveContentRootSegments(layout: RpgmLayoutKind): readonly string[] {
+  return RPGM_CONTENT_ROOTS[layout];
+}
+
+export interface DetectLayoutOptions {
+  readonly lstatFn?: (targetPath: string) => Promise<Stats>;
+}
 
 export interface RpgmLayout {
   readonly layout: RpgmLayoutKind;
@@ -63,16 +86,16 @@ function isNotFoundError(err: unknown): boolean {
 
 async function probeLayout(
   gameDir: string,
-  layout: RpgmLayoutKind
+  layout: RpgmLayoutKind,
+  lstatFn: (targetPath: string) => Promise<Stats>
 ): Promise<string | null> {
-  const candidateDataDir =
-    layout === 'www/data' ? path.join(gameDir, 'www', 'data') : path.join(gameDir, 'data');
+  const candidateDataDir = path.join(gameDir, ...RPGM_CONTENT_ROOTS[layout], 'data');
   const candidateSystem = path.join(candidateDataDir, 'System.json');
 
-  const safeSystemPath = await assertContainedPath(gameDir, candidateSystem);
+  await assertContainedPath(gameDir, candidateSystem);
   try {
-    const stats = await fs.stat(safeSystemPath);
-    if (!stats.isFile()) {
+    const stats = await lstatFn(candidateSystem);
+    if (stats.isSymbolicLink() || !stats.isFile()) {
       return null;
     }
   } catch (err) {
@@ -86,27 +109,31 @@ async function probeLayout(
 }
 
 /**
- * Detects whether `gameDir` uses RPG Maker MV (`www/data`) or MZ/MV (`data`) layout
- * and enumerates only contained regular files matching `isWhitelistedRpgmDataFile`.
+ * Detects whether `gameDir` uses RPG Maker MV/MZ layout (`www/data`, `data`,
+ * `bin/www/data`, or `bin/data`) and enumerates only contained regular files
+ * matching `isWhitelistedRpgmDataFile`.
  */
-export async function detectLayout(gameDir: string): Promise<RpgmLayout> {
+export async function detectLayout(
+  gameDir: string,
+  options?: DetectLayoutOptions
+): Promise<RpgmLayout> {
+  const lstatFn = options?.lstatFn ?? fs.lstat;
   let layout: RpgmLayoutKind | null = null;
   let safeDataDir: string | null = null;
 
-  const mvDataDir = await probeLayout(gameDir, 'www/data');
-  if (mvDataDir !== null) {
-    layout = 'www/data';
-    safeDataDir = mvDataDir;
-  } else {
-    const mzDataDir = await probeLayout(gameDir, 'data');
-    if (mzDataDir !== null) {
-      layout = 'data';
-      safeDataDir = mzDataDir;
+  for (const candidateLayout of LAYOUT_PROBE_ORDER) {
+    const foundDir = await probeLayout(gameDir, candidateLayout, lstatFn);
+    if (foundDir !== null) {
+      layout = candidateLayout;
+      safeDataDir = foundDir;
+      break;
     }
   }
 
   if (layout === null || safeDataDir === null) {
-    throw new Error('RPG Maker MV/MZ data directory (www/data/System.json or data/System.json) not found');
+    throw new Error(
+      'RPG Maker MV/MZ data directory (www/data/System.json, data/System.json, bin/www/data/System.json, or bin/data/System.json) not found'
+    );
   }
 
   const entries = await fs.readdir(safeDataDir);
@@ -116,10 +143,11 @@ export async function detectLayout(gameDir: string): Promise<RpgmLayout> {
     if (!isWhitelistedRpgmDataFile(fileName)) {
       continue;
     }
-    const safeFilePath = await assertContainedPath(gameDir, path.join(safeDataDir, fileName));
+    const candidateFilePath = path.join(safeDataDir, fileName);
+    await assertContainedPath(gameDir, candidateFilePath);
     try {
-      const stats = await fs.stat(safeFilePath);
-      if (stats.isFile()) {
+      const stats = await lstatFn(candidateFilePath);
+      if (!stats.isSymbolicLink() && stats.isFile()) {
         files.push(fileName);
       }
     } catch (err) {

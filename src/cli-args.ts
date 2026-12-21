@@ -5,6 +5,12 @@ import {
   DEFAULT_OPENAI_MODEL,
 } from './translate/providers/openai-compatible.js';
 import { ProviderError, type ProviderId } from './translate/types.js';
+import {
+  normalizeSourceLang,
+  sanitizeTargetLangSegment,
+  TARGET_LANG_RE,
+} from './utils/lang.js';
+import { CONTROL_CHAR_RE } from './utils/validation.js';
 
 export class CliUsageError extends Error {
   constructor(message: string, options?: { readonly cause?: unknown }) {
@@ -31,38 +37,16 @@ export interface TranslateCommand {
   readonly gameDir: string;
   readonly addonDataDir: string;
   readonly targetLang: string;
+  readonly sourceLang?: string;
   readonly providerConfig: TranslateProviderConfig;
   readonly maxLineWidth: number;
   readonly concurrency: number;
 }
 
-export interface RestoreCommand {
-  readonly kind: 'restore';
-  readonly verbosity: CliVerbosity;
-  readonly gameDir: string;
-  readonly addonDataDir: string;
-}
-
-export type ClearCacheCommand =
-  | {
-      readonly kind: 'clear-cache';
-      readonly verbosity: CliVerbosity;
-      readonly addonDataDir: string;
-      readonly scope: 'this-game';
-      readonly gameDir: string;
-    }
-  | {
-      readonly kind: 'clear-cache';
-      readonly verbosity: CliVerbosity;
-      readonly addonDataDir: string;
-      readonly scope: 'all';
-      readonly gameDir?: string;
-    };
-
-export type CliCommand = TranslateCommand | RestoreCommand | ClearCacheCommand;
+export type CliCommand = TranslateCommand;
 
 const UNSIGNED_INT_RE = /^\d+$/;
-const TARGET_LANG_RE = /^[A-Za-z0-9_-]{2,16}$/;
+const MAX_MODEL_LENGTH = 1024;
 const DEFAULT_MAX_LINE_WIDTH = 52;
 const MIN_MAX_LINE_WIDTH = 20;
 const MAX_MAX_LINE_WIDTH = 200;
@@ -74,12 +58,12 @@ const VALUE_FLAGS: ReadonlySet<string> = new Set([
   '--game-dir',
   '--addon-data-dir',
   '--target-lang',
+  '--source-lang',
   '--provider',
   '--base-url',
   '--model',
   '--max-line-width',
   '--concurrency',
-  '--scope',
 ]);
 
 function parseFlagTokens(args: readonly string[]): {
@@ -241,6 +225,12 @@ function resolveProviderConfig(
       if (trimmedModel.length === 0) {
         throw new CliUsageError('--model must be a non-empty string when provided');
       }
+      if (trimmedModel.length > MAX_MODEL_LENGTH) {
+        throw new CliUsageError(`--model must be at most ${MAX_MODEL_LENGTH} characters`);
+      }
+      if (CONTROL_CHAR_RE.test(trimmedModel)) {
+        throw new CliUsageError('--model must not contain control characters');
+      }
       model = trimmedModel;
     }
 
@@ -254,6 +244,9 @@ function resolveProviderConfig(
     }
 
     const trimmedKey = env['OPENAI_API_KEY']?.trim();
+    if (trimmedKey && CONTROL_CHAR_RE.test(trimmedKey)) {
+      throw new CliUsageError('OPENAI_API_KEY must not contain control characters');
+    }
     if (!isLoopbackEndpoint(baseUrl) && (!trimmedKey || trimmedKey.length === 0)) {
       throw new CliUsageError(
         'OPENAI_API_KEY is required for non-loopback --provider openai endpoints (or use a local loopback --base-url)'
@@ -282,6 +275,9 @@ function resolveProviderConfig(
   if (!trimmedKey || trimmedKey.length === 0) {
     throw new CliUsageError('DEEPL_API_KEY is required for --provider deepl');
   }
+  if (CONTROL_CHAR_RE.test(trimmedKey)) {
+    throw new CliUsageError('DEEPL_API_KEY must not contain control characters');
+  }
 
   return {
     provider: 'deepl',
@@ -299,67 +295,52 @@ export function parseCliArgs(
   env: NodeJS.ProcessEnv = process.env
 ): CliCommand {
   if (argv.length === 0) {
-    throw new CliUsageError('Missing command: expected "translate", "restore", or "clear-cache"');
+    throw new CliUsageError('Missing command: expected "translate"');
   }
 
   const command = argv[0];
-  if (command !== 'translate' && command !== 'restore' && command !== 'clear-cache') {
-    throw new CliUsageError(
-      `Unknown command "${command}": expected "translate", "restore", or "clear-cache"`
-    );
+  if (command !== 'translate') {
+    throw new CliUsageError(`Unknown command "${command}": expected "translate"`);
   }
 
   const { flags, verbosity } = parseFlagTokens(argv.slice(1));
   const addonDataDir = resolveAddonDataDir(flags, env);
 
-  if (command === 'restore') {
-    const gameDir = validateDirectoryPath('--game-dir', flags.get('--game-dir'));
-    return {
-      kind: 'restore',
-      verbosity,
-      gameDir,
-      addonDataDir,
-    };
-  }
-
-  if (command === 'clear-cache') {
-    const scope = flags.get('--scope');
-    if (scope !== 'this-game' && scope !== 'all') {
-      throw new CliUsageError(
-        `--scope must be "this-game" or "all" (got ${scope === undefined ? 'missing' : `"${scope}"`})`
-      );
-    }
-
-    if (scope === 'this-game') {
-      const gameDir = validateDirectoryPath('--game-dir', flags.get('--game-dir'));
-      return {
-        kind: 'clear-cache',
-        verbosity,
-        addonDataDir,
-        scope: 'this-game',
-        gameDir,
-      };
-    }
-
-    const gameDir = flags.has('--game-dir')
-      ? validateDirectoryPath('--game-dir', flags.get('--game-dir'))
-      : undefined;
-    return {
-      kind: 'clear-cache',
-      verbosity,
-      addonDataDir,
-      scope: 'all',
-      gameDir,
-    };
-  }
-
   // command === 'translate'
   const gameDir = validateDirectoryPath('--game-dir', flags.get('--game-dir'));
-  const targetLang = flags.get('--target-lang');
-  if (targetLang === undefined || !TARGET_LANG_RE.test(targetLang)) {
+  const rawTargetLang = flags.get('--target-lang');
+  if (rawTargetLang === undefined) {
     throw new CliUsageError(
-      '--target-lang is required and must match /^[A-Za-z0-9_-]{2,16}$/ (e.g. "en", "zh-CN")'
+      `--target-lang is required and must match /${TARGET_LANG_RE.source}/ (e.g. "en", "zh-CN")`
     );
+  }
+  let targetLang: string;
+  try {
+    targetLang = sanitizeTargetLangSegment(rawTargetLang);
+  } catch (err) {
+    if (err instanceof RangeError) {
+      throw new CliUsageError(
+        `--target-lang is required and must match /${TARGET_LANG_RE.source}/ (e.g. "en", "zh-CN"): ${err.message}`,
+        { cause: err }
+      );
+    }
+    throw err;
+  }
+
+  let sourceLang: string | undefined = undefined;
+  if (flags.has('--source-lang')) {
+    const rawSourceLang = flags.get('--source-lang');
+    try {
+      sourceLang = normalizeSourceLang(rawSourceLang);
+    } catch (err) {
+      if (err instanceof RangeError) {
+        throw new CliUsageError(
+          `--source-lang must be "auto" or match /${TARGET_LANG_RE.source}/ (e.g. "ja", "zh-CN"): ${err.message}`,
+          { cause: err }
+        );
+      }
+      throw err;
+    }
   }
 
   const maxLineWidth = parseBoundedInt(
@@ -384,6 +365,7 @@ export function parseCliArgs(
     gameDir,
     addonDataDir,
     targetLang,
+    ...(sourceLang !== undefined ? { sourceLang } : {}),
     providerConfig,
     maxLineWidth,
     concurrency,

@@ -1,20 +1,19 @@
+import type { Stats } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import type { ClearCacheCommand, RestoreCommand, TranslateCommand } from './cli-args.js';
+import type { TranslateCommand } from './cli-args.js';
 import type { ProgressCallback } from './progress.js';
 import { extractFromGameJson } from './rpgm/extractor.js';
 import { captureWireMetadata, detectLayout } from './rpgm/layout.js';
 import { patchGameJson } from './rpgm/patcher.js';
-import { sha256Hex, writeFileAtomic } from './storage/atomic-fs.js';
+import { loadMppChoiceHelpCommands } from './rpgm/plugins-config.js';
+import { writeFileAtomic } from './storage/atomic-fs.js';
 import {
-  BackupIntegrityError,
-  ensureBackup,
-  restoreBackup,
-  type ReadFileBufferFn,
-} from './storage/backup-store.js';
+  buildSidecarDescriptor,
+  stageAndPromoteSidecarDir,
+} from './storage/sidecar-store.js';
 import {
-  clearCache,
   TranslationCache,
   type TranslationCacheKeyInput,
 } from './storage/translation-cache.js';
@@ -30,8 +29,13 @@ import {
   OpenAICompatibleProvider,
 } from './translate/providers/openai-compatible.js';
 import type { TranslationProvider } from './translate/types.js';
-import { assertContainedPath } from './utils/path-safety.js';
+import { assertContainedPath, computeGameHash, isEnoent } from './utils/path-safety.js';
 import { createSecretRedactor } from './utils/secret-redactor.js';
+
+export type ReadFileBufferFn = (
+  filePath: string,
+  options?: { readonly signal?: AbortSignal }
+) => Promise<Buffer>;
 
 export interface ActionDeps {
   readonly progress: ProgressCallback;
@@ -42,6 +46,7 @@ export interface TranslateActionDeps extends ActionDeps {
   readonly warnFn?: (message: string) => void;
   readonly cacheWriteAtomicFn?: typeof writeFileAtomic;
   readonly readFileFn?: ReadFileBufferFn;
+  readonly lstatFn?: (targetPath: string) => Promise<Stats>;
 }
 
 function parseSnapshotJson(relPath: string, raw: Buffer, hasBom: boolean): unknown {
@@ -139,35 +144,63 @@ export async function runTranslateAction(
   };
 
   const readFileFn: ReadFileBufferFn = deps.readFileFn ?? fs.readFile;
+  const lstatFn = deps.lstatFn ?? fs.lstat;
   const { provider, keyInput } = createProviderAndCacheKey(command, redact);
 
   deps.progress({ percent: 0, step: 'Detecting RPG Maker layout' });
-  const detected = await detectLayout(command.gameDir);
+  const detected = await detectLayout(command.gameDir, { lstatFn: deps.lstatFn });
   deps.signal?.throwIfAborted();
 
-  deps.progress({ percent: 2, step: 'Verifying immutable backup snapshot' });
-  const backup = await ensureBackup(
-    command.addonDataDir,
-    command.gameDir,
-    detected.layout,
-    detected.files,
-    deps.signal
-  );
+  deps.progress({ percent: 2, step: 'Checking for legacy v1 backup' });
+  let addonDataDirExists = true;
+  try {
+    await lstatFn(command.addonDataDir);
+  } catch (err) {
+    if (isEnoent(err)) {
+      addonDataDirExists = false;
+    } else {
+      throw err;
+    }
+  }
 
-  const snapshotFiles = Object.keys(backup.manifest.files);
+  if (addonDataDirExists) {
+    const gameHash = computeGameHash(command.gameDir);
+    const candidateLegacyBackupDir = path.join(command.addonDataDir, 'backups', gameHash);
+    await assertContainedPath(command.addonDataDir, candidateLegacyBackupDir);
+    try {
+      await lstatFn(candidateLegacyBackupDir);
+      throw new Error(
+        `Legacy v1 backup detected at backups/${gameHash}/ (containing manifest.json and files/). ` +
+          `Before running v2 translate, restore the original files/*.json back into the game's data directory listed in manifest.json and remove backups/${gameHash}/.`
+      );
+    } catch (err) {
+      if (!isEnoent(err)) {
+        throw err;
+      }
+    }
+  }
 
-  // Phase 1: Streaming read & extract from verified backup snapshot (O(maxSingleFileBytes))
+  const safeGameDataDir = detected.dataDir;
+  const sourceFiles = detected.files;
+  const choiceHelpCommands = await loadMppChoiceHelpCommands(command.gameDir, detected.layout, {
+    lstatFn: deps.lstatFn,
+    warnFn: emitWarning,
+  });
+
+  // Phase 1: Streaming read & extract from pristine game data directory (O(maxSingleFileBytes))
   const pipelineItems: PipelineTranslationItem[] = [];
-  for (const relPath of snapshotFiles) {
+  for (const relPath of sourceFiles) {
     deps.signal?.throwIfAborted();
-    const srcPath = await assertContainedPath(
-      backup.backupFilesDir,
-      path.join(backup.backupFilesDir, relPath)
-    );
-    const raw = await readFileFn(srcPath, { signal: deps.signal });
+    const candidateSrcPath = path.join(safeGameDataDir, relPath);
+    await assertContainedPath(command.gameDir, candidateSrcPath);
+    const srcStats = await lstatFn(candidateSrcPath);
+    if (srcStats.isSymbolicLink() || !srcStats.isFile()) {
+      throw new Error(`Refusing to read non-regular or symlinked RPGM data file "${relPath}"`);
+    }
+    const raw = await readFileFn(candidateSrcPath, { signal: deps.signal });
     const hasBom = raw.length >= 3 && raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf;
     const parsed = parseSnapshotJson(relPath, raw, hasBom);
-    const units = extractFromGameJson(relPath, parsed);
+    const units = extractFromGameJson(relPath, parsed, { choiceHelpCommands });
 
     for (const unit of units) {
       const isChoice = unit.kind === 'event-choice';
@@ -193,7 +226,7 @@ export async function runTranslateAction(
 
   deps.progress({
     percent: 10,
-    step: `Extracted ${pipelineItems.length} text units from ${snapshotFiles.length} files`,
+    step: `Extracted ${pipelineItems.length} text units from ${sourceFiles.length} files`,
   });
 
   // Phase 2 & Phase 3 with unconditional cache.waitForIdle() durability drain
@@ -201,6 +234,7 @@ export async function runTranslateAction(
     addonDataDir: command.addonDataDir,
     gameDir: command.gameDir,
     targetLang: command.targetLang,
+    sourceLang: command.sourceLang,
     keyInput,
     writeAtomicFn: deps.cacheWriteAtomicFn,
     warnFn: emitWarning,
@@ -223,6 +257,7 @@ export async function runTranslateAction(
       provider,
       cache,
       targetLang: command.targetLang,
+      sourceLang: command.sourceLang,
       concurrency: command.concurrency,
       signal: deps.signal,
       onProgress: (stats) => {
@@ -238,61 +273,79 @@ export async function runTranslateAction(
 
     finalStats = pipelineResult.stats;
 
-    // Phase 3: Re-anchored integrity verification, patch, and atomic write
-    const safeBackupFilesDir = await assertContainedPath(
-      command.addonDataDir,
-      backup.backupFilesDir
-    );
-    const safeGameDataDir = await assertContainedPath(
-      command.gameDir,
-      path.join(command.gameDir, backup.manifest.layout)
-    );
+    // Phase 3: Non-destructive sidecar staging, patch, descriptor write, and atomic promotion
+    deps.progress({ percent: 85, step: 'Staging sidecar translation directory' });
 
-    for (let i = 0; i < snapshotFiles.length; i++) {
-      const relPath = snapshotFiles[i];
-      deps.signal?.throwIfAborted();
+    const modelName =
+      command.providerConfig.provider === 'openai' ? command.providerConfig.model : undefined;
+    const labelSuffix =
+      modelName !== undefined
+        ? `${command.providerConfig.provider} / ${modelName}`
+        : command.providerConfig.provider;
+    const descriptor = buildSidecarDescriptor({
+      label: `${command.targetLang} (${labelSuffix})`,
+      swapTarget: detected.layout,
+      targetLang: command.targetLang,
+      sourceLang: command.sourceLang ?? 'auto',
+      provider: command.providerConfig.provider,
+      model: modelName,
+      createdAt: new Date().toISOString(),
+      redact,
+    });
 
-      const srcPath = await assertContainedPath(
-        safeBackupFilesDir,
-        path.join(safeBackupFilesDir, relPath)
-      );
-      const destPath = await assertContainedPath(
-        safeGameDataDir,
-        path.join(safeGameDataDir, relPath)
-      );
+    const promotionResult = await stageAndPromoteSidecarDir({
+      gameDir: command.gameDir,
+      layout: detected.layout,
+      sourceDataDir: safeGameDataDir,
+      targetLang: command.targetLang,
+      descriptor,
+      signal: deps.signal,
+      lstatFn: deps.lstatFn,
+      warnFn: emitWarning,
+      populateWhitelisted: async (stagingDir) => {
+        let count = 0;
+        for (let i = 0; i < sourceFiles.length; i++) {
+          const relPath = sourceFiles[i];
+          deps.signal?.throwIfAborted();
 
-      const raw = await readFileFn(srcPath, { signal: deps.signal });
-      const entry = backup.manifest.files[relPath];
-      if (!entry || raw.length !== entry.size || sha256Hex(raw) !== entry.sha256) {
-        throw new BackupIntegrityError(
-          `Backup snapshot integrity mismatch during Phase 3 patch for "${relPath}"`
-        );
-      }
+          const candidateSrcPath = path.join(safeGameDataDir, relPath);
+          await assertContainedPath(command.gameDir, candidateSrcPath);
+          const srcStats = await lstatFn(candidateSrcPath);
+          if (srcStats.isSymbolicLink() || !srcStats.isFile()) {
+            throw new Error(
+              `Refusing to read non-regular or symlinked RPGM data file "${relPath}"`
+            );
+          }
 
-      const wire = captureWireMetadata(raw);
-      const parsed = parseSnapshotJson(relPath, raw, wire.hasBom);
-      const units = extractFromGameJson(relPath, parsed);
-      const patched = patchGameJson(
-        parsed,
-        units,
-        pipelineResult.translations,
-        wire,
-        command.maxLineWidth
-      );
+          const destPath = await assertContainedPath(stagingDir, path.join(stagingDir, relPath));
+          const raw = await readFileFn(candidateSrcPath, { signal: deps.signal });
 
-      const outputBuffer = patched.changed ? patched.buffer : raw;
-      if (patched.changed || backup.status === 'existing') {
-        await writeFileAtomic(destPath, outputBuffer, { signal: deps.signal });
-        writtenFiles += 1;
-      }
+          const wire = captureWireMetadata(raw);
+          const parsed = parseSnapshotJson(relPath, raw, wire.hasBom);
+          const units = extractFromGameJson(relPath, parsed, { choiceHelpCommands });
+          const patched = patchGameJson(
+            parsed,
+            units,
+            pipelineResult.translations,
+            wire,
+            command.maxLineWidth
+          );
 
-      const phase3Percent =
-        85 + Math.floor(((i + 1) / Math.max(1, snapshotFiles.length)) * 14);
-      deps.progress({
-        percent: phase3Percent,
-        step: `Patched ${i + 1}/${snapshotFiles.length} files`,
-      });
-    }
+          const outputBuffer = patched.changed ? patched.buffer : raw;
+          await writeFileAtomic(destPath, outputBuffer, { signal: deps.signal });
+          count += 1;
+
+          const phase3Percent =
+            85 + Math.floor(((i + 1) / Math.max(1, sourceFiles.length)) * 14);
+          deps.progress({
+            percent: phase3Percent,
+            step: `Patched ${i + 1}/${sourceFiles.length} files`,
+          });
+        }
+        return count;
+      },
+    });
+    writtenFiles = promotionResult.writtenFiles;
   } catch (err) {
     primaryError = err;
     throw err;
@@ -321,47 +374,4 @@ export async function runTranslateAction(
       `Completed with ${finalStats.warnings} fallback warning(s); original shielded text was preserved for unverified items.`
     );
   }
-}
-
-/**
- * Restores byte-identical original RPG Maker data files from the verified backup snapshot.
- */
-export async function runRestoreAction(
-  command: RestoreCommand,
-  deps: ActionDeps
-): Promise<void> {
-  deps.signal?.throwIfAborted();
-  deps.progress({ percent: 0, step: 'Restoring original RPG Maker files from backup' });
-  const result = await restoreBackup(command.addonDataDir, command.gameDir, deps.signal);
-  deps.progress({
-    percent: 100,
-    step: `Restored ${result.restoredFiles} original files (${result.layout})`,
-  });
-}
-
-/**
- * Clears cached translations for either the specified game or all games.
- */
-export async function runClearCacheAction(
-  command: ClearCacheCommand,
-  deps: ActionDeps
-): Promise<void> {
-  deps.signal?.throwIfAborted();
-  deps.progress({ percent: 0, step: `Clearing translation cache (${command.scope})` });
-  if (command.scope === 'this-game') {
-    await clearCache(command.addonDataDir, {
-      scope: 'this-game',
-      gameDir: command.gameDir,
-      signal: deps.signal,
-    });
-  } else {
-    await clearCache(command.addonDataDir, {
-      scope: 'all',
-      signal: deps.signal,
-    });
-  }
-  deps.progress({
-    percent: 100,
-    step: `Cleared translation cache (${command.scope})`,
-  });
 }

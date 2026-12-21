@@ -7,6 +7,8 @@ import {
   captureWireMetadata,
   detectLayout,
   isWhitelistedRpgmDataFile,
+  resolveContentRootSegments,
+  RPGM_CONTENT_ROOTS,
 } from '../src/rpgm/layout.js';
 import {
   assertContainedPath,
@@ -310,8 +312,122 @@ describe('detectLayout', () => {
 
   it('throws when neither www/data/System.json nor data/System.json exists', async () => {
     const emptyDir = await makeTempDir('rpgm-empty-');
-    await expect(detectLayout(emptyDir)).rejects.toThrow(/not found/i);
+    await expect(detectLayout(emptyDir)).rejects.toThrow(
+      /www\/data\/System\.json.*data\/System\.json.*bin\/www\/data\/System\.json.*bin\/data\/System\.json/i
+    );
   });
+
+  it('exposes RPGM_CONTENT_ROOTS and detects all four layouts in v1 precedence order', async () => {
+    expect(RPGM_CONTENT_ROOTS).toEqual({
+      'www/data': ['www'],
+      data: [],
+      'bin/www/data': ['bin', 'www'],
+      'bin/data': ['bin'],
+    });
+    expect(resolveContentRootSegments('www/data')).toEqual(['www']);
+    expect(resolveContentRootSegments('data')).toEqual([]);
+    expect(resolveContentRootSegments('bin/www/data')).toEqual(['bin', 'www']);
+    expect(resolveContentRootSegments('bin/data')).toEqual(['bin']);
+
+    const gameDir = await makeTempDir('rpgm-multi-layout-');
+    const writeSystem = async (rel: string) => {
+      const dir = path.join(gameDir, rel);
+      await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(path.join(dir, 'System.json'), '{}', 'utf8');
+    };
+
+    await writeSystem(path.join('bin', 'data'));
+    expect((await detectLayout(gameDir)).layout).toBe('bin/data');
+
+    await writeSystem(path.join('bin', 'www', 'data'));
+    expect((await detectLayout(gameDir)).layout).toBe('bin/www/data');
+
+    await writeSystem('data');
+    expect((await detectLayout(gameDir)).layout).toBe('data');
+
+    await writeSystem(path.join('www', 'data'));
+    expect((await detectLayout(gameDir)).layout).toBe('www/data');
+  });
+
+  it('rejects in-tree symlinked System.json via lstatFn with pre-resolution candidate path', async () => {
+    const gameDir = await makeTempDir('rpgm-lstat-sys-');
+    const dataDir = path.join(gameDir, 'data');
+    await fs.mkdir(dataDir, { recursive: true });
+    const realTargetPath = path.join(dataDir, 'RealSystem.json');
+    const systemPath = path.join(dataDir, 'System.json');
+    await fs.writeFile(realTargetPath, '{}', 'utf8');
+    await fs.writeFile(systemPath, '{}', 'utf8');
+
+    const observedPaths: string[] = [];
+    const lstatFn = async (targetPath: string) => {
+      observedPaths.push(targetPath);
+      const real = await fs.lstat(targetPath);
+      if (targetPath.endsWith(path.join('data', 'System.json'))) {
+        return Object.assign(Object.create(Object.getPrototypeOf(real)), real, {
+          isSymbolicLink: () => true,
+          isFile: () => false,
+        });
+      }
+      return real;
+    };
+
+    await expect(detectLayout(gameDir, { lstatFn })).rejects.toThrow(/not found/i);
+    const matching = observedPaths.filter((p) => p.endsWith(path.join('data', 'System.json')));
+    expect(matching.length).toBeGreaterThanOrEqual(1);
+    for (const calledPath of matching) {
+      expect(calledPath).not.toBe(realTargetPath);
+    }
+  });
+
+  it('excludes in-tree symlinked Map001.json via lstatFn with pre-resolution candidate path', async () => {
+    const gameDir = await makeTempDir('rpgm-lstat-map-');
+    const dataDir = path.join(gameDir, 'data');
+    await fs.mkdir(dataDir, { recursive: true });
+    const realTargetPath = path.join(dataDir, 'RealMap.json');
+    await fs.writeFile(realTargetPath, '{}', 'utf8');
+    await fs.writeFile(path.join(dataDir, 'System.json'), '{}', 'utf8');
+    await fs.writeFile(path.join(dataDir, 'Map001.json'), '{}', 'utf8');
+
+    const observedPaths: string[] = [];
+    const lstatFn = async (targetPath: string) => {
+      observedPaths.push(targetPath);
+      const real = await fs.lstat(targetPath);
+      if (targetPath.endsWith(path.join('data', 'Map001.json'))) {
+        return Object.assign(Object.create(Object.getPrototypeOf(real)), real, {
+          isSymbolicLink: () => true,
+          isFile: () => false,
+        });
+      }
+      return real;
+    };
+
+    const detected = await detectLayout(gameDir, { lstatFn });
+    expect(detected.files).toEqual(['System.json']);
+    const matching = observedPaths.filter((p) => p.endsWith(path.join('data', 'Map001.json')));
+    expect(matching).toHaveLength(1);
+    expect(matching[0]).not.toBe(realTargetPath);
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'rejects real POSIX in-tree symlinked System.json and Map001.json',
+    async () => {
+      const gameDir = await makeTempDir('rpgm-posix-sym-');
+      const dataDir = path.join(gameDir, 'data');
+      await fs.mkdir(dataDir, { recursive: true });
+      const targetFile = path.join(dataDir, 'RealTarget.json');
+      await fs.writeFile(targetFile, '{}', 'utf8');
+      await fs.symlink(targetFile, path.join(dataDir, 'System.json'), 'file');
+
+      await expect(detectLayout(gameDir)).rejects.toThrow(/not found/i);
+
+      await fs.unlink(path.join(dataDir, 'System.json'));
+      await fs.writeFile(path.join(dataDir, 'System.json'), '{}', 'utf8');
+      await fs.symlink(targetFile, path.join(dataDir, 'Map001.json'), 'file');
+
+      const detected = await detectLayout(gameDir);
+      expect(detected.files).toEqual(['System.json']);
+    }
+  );
 });
 
 describe('captureWireMetadata', () => {

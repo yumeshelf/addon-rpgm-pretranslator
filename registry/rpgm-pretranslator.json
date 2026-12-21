@@ -2,13 +2,50 @@
   "manifestVersion": 1,
   "id": "rpgm-pretranslator",
   "name": "RPG Maker MV/MZ Pre-Translator",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "author": "YumeShelf",
   "repositoryUrl": "https://github.com/yumeshelf/addon-rpgm-pretranslator",
-  "description": "Batch pre-translates RPG Maker MV/MZ game JSON files with escape-code shielding, immutable SHA-256 backups, and resume-safe caching.",
+  "description": "Batch pre-translates RPG Maker MV/MZ game JSON files into non-destructive language packs with escape-code shielding, optional source language selection, and resume-safe caching.",
   "category": "translation",
-  "strategy": "task",
-  "minAppVersion": "3.1.0",
+  "minAppVersion": "3.2.0",
+  "cleanOnExitDefault": false,
+  "pinnedActions": ["actions_tab"],
+  "directorySwap": {
+    "itemCategoryId": "translations",
+    "selectionSettingKey": "activeTranslation",
+    "targetCandidates": ["data", "www/data", "bin/data", "bin/www/data"]
+  },
+  "itemsSchema": [
+    {
+      "id": "translations",
+      "label": "Translations",
+      "kind": "directory-pattern",
+      "root": "gameDir",
+      "patterns": [
+        "data.yumeshelf-lang-*",
+        "www/data.yumeshelf-lang-*",
+        "bin/data.yumeshelf-lang-*",
+        "bin/www/data.yumeshelf-lang-*"
+      ],
+      "descriptorFile": ".yumeshelf-item.json",
+      "selectableAs": "activeTranslation"
+    },
+    {
+      "id": "cache",
+      "label": "Translation Cache",
+      "kind": "path",
+      "root": "addonDataDir",
+      "paths": ["cache/{{gameHash}}"]
+    }
+  ],
+  "configSchema": [
+    {
+      "key": "activeTranslation",
+      "type": "select",
+      "label": "Active Translation",
+      "required": false
+    }
+  ],
   "engineCompatibility": [
     {
       "tag": "RPGM",
@@ -20,8 +57,8 @@
       "id": "node-universal",
       "runtime": "node",
       "entryPoint": "dist/cli.mjs",
-      "downloadUrl": "https://github.com/yumeshelf/addon-rpgm-pretranslator/releases/download/v1.0.0/rpgm-pretranslator-v1.0.0.zip",
-      "sha256": "90c7c94e3a893bf462d745c12eb5b4e6542394067a93bbae7d2d384491e72022"
+      "downloadUrl": "https://github.com/yumeshelf/addon-rpgm-pretranslator/releases/download/v2.0.0/rpgm-pretranslator-v2.0.0.zip",
+      "sha256": "126d12b91690921da7226d9b283a22fa99b8a882bf83717ee444be5d61c10a24"
     }
   ],
   "credentialsSchema": [
@@ -44,7 +81,7 @@
     {
       "id": "translate",
       "label": "Translate Game",
-      "description": "Create an immutable backup of RPG Maker MV/MZ data files and batch-translate whitelisted text fields.",
+      "description": "Batch-translate whitelisted RPG Maker MV/MZ text fields into a non-destructive sidecar language directory without modifying original game files.",
       "mutatesGameFiles": true,
       "cancellable": true,
       "progressFormat": "json-stream",
@@ -58,6 +95,8 @@
         "{{provider}}",
         "--target-lang",
         "{{targetLang}}",
+        "--source-lang",
+        "{{sourceLang}}",
         "--base-url",
         "{{baseUrl}}",
         "--model",
@@ -82,6 +121,13 @@
           "label": "Target Language",
           "default": "en",
           "required": true
+        },
+        {
+          "key": "sourceLang",
+          "type": "string",
+          "label": "Source Language",
+          "description": "Optional source language tag (e.g. \"ja\", \"zh-CN\"). Leave blank for auto-detection.",
+          "required": false
         },
         {
           "key": "baseUrl",
@@ -112,48 +158,6 @@
           "description": "Maximum concurrent translation batches (1-16).",
           "default": 3,
           "required": false
-        }
-      ]
-    },
-    {
-      "id": "restore",
-      "label": "Restore Original Files",
-      "description": "Verify SHA-256 checksums and restore byte-identical original RPG Maker data JSON files.",
-      "mutatesGameFiles": true,
-      "cancellable": false,
-      "progressFormat": "json-stream",
-      "argsTemplate": [
-        "restore",
-        "--game-dir",
-        "{{gameDir}}",
-        "--addon-data-dir",
-        "{{addonDataDir}}"
-      ]
-    },
-    {
-      "id": "clear-cache",
-      "label": "Clear Translation Cache",
-      "description": "Remove cached translations for the current game or all games.",
-      "mutatesGameFiles": false,
-      "cancellable": true,
-      "progressFormat": "json-stream",
-      "argsTemplate": [
-        "clear-cache",
-        "--game-dir",
-        "{{gameDir}}",
-        "--addon-data-dir",
-        "{{addonDataDir}}",
-        "--scope",
-        "{{scope}}"
-      ],
-      "inputSchema": [
-        {
-          "key": "scope",
-          "type": "select",
-          "label": "Cache Scope",
-          "options": ["this-game", "all"],
-          "default": "this-game",
-          "required": true
         }
       ]
     }

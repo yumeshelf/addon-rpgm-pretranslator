@@ -67,7 +67,23 @@ describe('computeModelHash and TranslationCache key/ingress validation', () => {
     const gameDir = await makeTempDir('rpgm-game-lang-');
     const keyInput: TranslationCacheKeyInput = { provider: 'google-gtx' };
 
-    for (const badLang of ['../en', 'a', 'a'.repeat(17), 'en/us', 'en\\us']) {
+    for (const badLang of [
+      '../en',
+      'a',
+      'a'.repeat(17),
+      'en/us',
+      'en\\us',
+      'CON',
+      'con',
+      'Com1',
+      'NUL',
+      'en.',
+      'en ',
+      '-ja',
+      '_en',
+      '--',
+      '__',
+    ]) {
       expect(
         () => new TranslationCache({ addonDataDir, gameDir, targetLang: badLang, keyInput }),
         badLang
@@ -78,6 +94,40 @@ describe('computeModelHash and TranslationCache key/ingress validation', () => {
     const lower = new TranslationCache({ addonDataDir, gameDir, targetLang: 'zh-cn', keyInput });
     expect(upper.cachePath).toBe(lower.cachePath);
     expect(path.basename(upper.cachePath)).toBe('google-gtx-default-zh-cn.json');
+
+    // sourceLang isolation: 'auto' preserves legacy filename; explicit tags use .src-<safeSourceLang>.json
+    const autoCache = new TranslationCache({
+      addonDataDir,
+      gameDir,
+      targetLang: 'en',
+      sourceLang: '  AUTO  ',
+      keyInput,
+    });
+    expect(path.basename(autoCache.cachePath)).toBe('google-gtx-default-en.json');
+
+    const jaCache = new TranslationCache({
+      addonDataDir,
+      gameDir,
+      targetLang: 'en',
+      sourceLang: 'ja-JP',
+      keyInput,
+    });
+    expect(path.basename(jaCache.cachePath)).toBe('google-gtx-default-en.src-ja-jp.json');
+    expect(jaCache.cachePath).not.toBe(autoCache.cachePath);
+
+    for (const badSource of ['-ja', '-en', '_en', '--', '__']) {
+      expect(
+        () =>
+          new TranslationCache({
+            addonDataDir,
+            gameDir,
+            targetLang: 'en',
+            sourceLang: badSource,
+            keyInput,
+          }),
+        badSource
+      ).toThrow(RangeError);
+    }
   });
 
   it('rejects invalid throttling bounds with RangeError at construction', async () => {

@@ -3,22 +3,15 @@ import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  runClearCacheAction,
-  runRestoreAction,
-  runTranslateAction,
-} from '../src/actions.js';
+import { runTranslateAction } from '../src/actions.js';
 import {
   CliUsageError,
   parseCliArgs,
-  type ClearCacheCommand,
-  type RestoreCommand,
   type TranslateCommand,
 } from '../src/cli-args.js';
 import { createFatalCrashHandler } from '../src/cli.js';
 import { createProgressReporter, type ProgressEvent } from '../src/progress.js';
 import type { writeFileAtomic } from '../src/storage/atomic-fs.js';
-import { BackupIntegrityError, ensureBackup } from '../src/storage/backup-store.js';
 import { TranslationCache } from '../src/storage/translation-cache.js';
 import {
   DEFAULT_OPENAI_BASE_URL,
@@ -26,6 +19,7 @@ import {
   OPENAI_PROMPT_VERSION,
 } from '../src/translate/providers/openai-compatible.js';
 import { ProviderError } from '../src/translate/types.js';
+import { computeGameHash } from '../src/utils/path-safety.js';
 import { createSecretRedactor } from '../src/utils/secret-redactor.js';
 
 const tempDirs: string[] = [];
@@ -195,7 +189,7 @@ describe('parseCliArgs boundary, path, verbosity & credential validation', () =>
     expect(maxCmd.concurrency).toBe(16);
   });
 
-  it('validates gameDir and addonDataDir symmetrically across commands and allows optional gameDir on clear-cache --scope all', () => {
+  it('validates gameDir and addonDataDir on translate and rejects unknown subcommands', () => {
     const rootPaths = [path.parse(process.cwd()).root, '/'];
     if (process.platform === 'win32') {
       rootPaths.push('C:\\');
@@ -217,29 +211,40 @@ describe('parseCliArgs boundary, path, verbosity & credential validation', () =>
         )
       ).toThrow(CliUsageError);
 
-      expect(() => parseCliArgs(['restore', '--game-dir', badDir], baseEnv)).toThrow(CliUsageError);
-
-      expect(() =>
-        parseCliArgs(['clear-cache', '--scope', 'this-game', '--game-dir', badDir], baseEnv)
-      ).toThrow(CliUsageError);
-
       // Explicit empty/whitespace/NUL/root --addon-data-dir must NOT fall back to env
       expect(() =>
         parseCliArgs(
-          ['restore', '--game-dir', sampleGameDir, '--addon-data-dir', badDir],
+          [
+            'translate',
+            '--game-dir',
+            sampleGameDir,
+            '--addon-data-dir',
+            badDir,
+            '--target-lang',
+            'en',
+            '--provider',
+            'google-gtx',
+          ],
           baseEnv
         )
       ).toThrow(CliUsageError);
     }
 
     // Missing both --addon-data-dir and YUMESHELF_ADDON_DATA_DIR
-    expect(() => parseCliArgs(['restore', '--game-dir', sampleGameDir], {})).toThrow(CliUsageError);
-
-    // Standalone clear-cache --scope all succeeds without --game-dir
-    const clearAll = parseCliArgs(['clear-cache', '--scope', 'all'], baseEnv) as ClearCacheCommand;
-    expect(clearAll.kind).toBe('clear-cache');
-    expect(clearAll.scope).toBe('all');
-    expect(clearAll.gameDir).toBeUndefined();
+    expect(() =>
+      parseCliArgs(
+        [
+          'translate',
+          '--game-dir',
+          sampleGameDir,
+          '--target-lang',
+          'en',
+          '--provider',
+          'google-gtx',
+        ],
+        {}
+      )
+    ).toThrow(CliUsageError);
   });
 
   it('enforces omitted-vs-explicit --model/--base-url rules, SSRF wrapping, and provider credential ingress', () => {
@@ -629,9 +634,9 @@ describe('runTranslateAction in-process streaming, security & teardown tests', (
     expect(httpRequestCount).toBe(0);
   });
 
-  it('rejects with BackupIntegrityError on Phase 3 tampered snapshot bytes without mutating gameDir', async () => {
-    const gameDir = await makeTempDir('rpgm-tamper-game-');
-    const addonDataDir = await makeTempDir('rpgm-tamper-data-');
+  it('leaves original dataDir byte-identical, creates no promoted sidecar, and cleans up .tmp-yumeshelf-* on Phase 3 failure', async () => {
+    const gameDir = await makeTempDir('rpgm-p3fail-game-');
+    const addonDataDir = await makeTempDir('rpgm-p3fail-data-');
     const originalSystem = JSON.stringify({ gameTitle: '元のタイトル' });
     const dataDir = await seedMzGame(gameDir, {
       'System.json': originalSystem,
@@ -649,12 +654,10 @@ describe('runTranslateAction in-process streaming, security & teardown tests', (
       options?: { readonly signal?: AbortSignal }
     ): Promise<Buffer> => {
       readCount += 1;
-      const buf = await fs.readFile(filePath, options);
       if (readCount === 2) {
-        // Tamper on Phase 3 read
-        return Buffer.from(JSON.stringify({ gameTitle: 'TAMPERED' }), 'utf8');
+        throw new Error('simulated Phase 3 read failure');
       }
-      return buf;
+      return fs.readFile(filePath, options);
     };
 
     const cmd: TranslateCommand = {
@@ -669,11 +672,15 @@ describe('runTranslateAction in-process streaming, security & teardown tests', (
     };
 
     await expect(runTranslateAction(cmd, { progress: () => {}, readFileFn })).rejects.toThrow(
-      BackupIntegrityError
+      'simulated Phase 3 read failure'
     );
 
     const diskContent = await fs.readFile(path.join(dataDir, 'System.json'), 'utf8');
     expect(diskContent).toBe(originalSystem);
+
+    const rootEntries = await fs.readdir(gameDir);
+    expect(rootEntries).not.toContain('data.yumeshelf-lang-en');
+    expect(rootEntries.filter((f) => f.includes('.tmp-yumeshelf-'))).toEqual([]);
   });
 
   it('forwards explicit providerConfig.apiKey instead of ambient process.env.OPENAI_API_KEY', async () => {
@@ -741,9 +748,11 @@ describe('runTranslateAction in-process streaming, security & teardown tests', (
         },
       ],
     };
+    const rawSystem = JSON.stringify({ gameTitle: '' });
+    const rawMap = JSON.stringify(map001);
     const dataDir = await seedMzGame(gameDir, {
-      'System.json': JSON.stringify({ gameTitle: '' }),
-      'Map001.json': JSON.stringify(map001),
+      'System.json': rawSystem,
+      'Map001.json': rawMap,
     });
 
     const { url } = await startMockServer((_req, body, res) => {
@@ -776,12 +785,17 @@ describe('runTranslateAction in-process streaming, security & teardown tests', (
       warnFn: () => {},
     });
 
+    const sidecarDir = path.join(gameDir, 'data.yumeshelf-lang-en');
     const patchedMap = JSON.parse(
-      await fs.readFile(path.join(dataDir, 'Map001.json'), 'utf8')
+      await fs.readFile(path.join(sidecarDir, 'Map001.json'), 'utf8')
     ) as typeof map001;
     const list = patchedMap.events[1]!.pages[0].list;
     expect(list[0].parameters[0]).toEqual(['攻撃']);
     expect(list[1].parameters[0]).toBe('Hello');
+
+    // Unchanged whitelisted file is unconditionally present in sidecar; original dataDir stays byte-identical
+    expect(await fs.readFile(path.join(sidecarDir, 'System.json'), 'utf8')).toBe(rawSystem);
+    expect(await fs.readFile(path.join(dataDir, 'Map001.json'), 'utf8')).toBe(rawMap);
 
     const cache = new TranslationCache({
       addonDataDir,
@@ -820,9 +834,10 @@ describe('runTranslateAction in-process streaming, security & teardown tests', (
         },
       ],
     };
+    const rawMap = JSON.stringify(map001);
     const dataDir = await seedMzGame(gameDir, {
       'System.json': JSON.stringify({ gameTitle: '' }),
-      'Map001.json': JSON.stringify(map001),
+      'Map001.json': rawMap,
     });
 
     const { url } = await startMockServer((_req, body, res) => {
@@ -855,12 +870,14 @@ describe('runTranslateAction in-process streaming, security & teardown tests', (
       warnFn: () => {},
     });
 
+    const sidecarDir = path.join(gameDir, 'data.yumeshelf-lang-en');
     const patchedMap = JSON.parse(
-      await fs.readFile(path.join(dataDir, 'Map001.json'), 'utf8')
+      await fs.readFile(path.join(sidecarDir, 'Map001.json'), 'utf8')
     ) as typeof map001;
     const emittedLine = patchedMap.events[1]!.pages[0].list[0].parameters[0];
     expect(emittedLine).toBe('\\n<受付嬢>Hello');
     expect(emittedLine).not.toMatch(/[\r\n]/);
+    expect(await fs.readFile(path.join(dataDir, 'Map001.json'), 'utf8')).toBe(rawMap);
 
     const cache = new TranslationCache({
       addonDataDir,
@@ -1021,98 +1038,361 @@ describe('runTranslateAction in-process streaming, security & teardown tests', (
 
     expect(progressEvents.some((ev) => ev.percent === 100)).toBe(false);
   });
-});
 
-describe('runRestoreAction & runClearCacheAction in-process tests', () => {
-  it('restores mutated files byte-identically and emits percent:100 with exact restoredFiles count', async () => {
-    const gameDir = await makeTempDir('rpgm-restore-game-');
-    const addonDataDir = await makeTempDir('rpgm-restore-data-');
-    const origSystem = JSON.stringify({ gameTitle: 'Original' });
-    const origMap = JSON.stringify({ displayName: 'Village', events: [null] });
-    const dataDir = await seedMzGame(gameDir, {
-      'System.json': origSystem,
-      'Map001.json': origMap,
+  it('rejects legacy v1 backups, handles non-existent addonDataDir, and fails closed on non-ENOENT lstatFn errors', async () => {
+    const gameDir = await makeTempDir('rpgm-legacy-game-');
+    const addonDataDir = await makeTempDir('rpgm-legacy-data-');
+    const originalSystem = JSON.stringify({ gameTitle: 'Title' });
+    const dataDir = await seedMzGame(gameDir, { 'System.json': originalSystem });
+    const gameHash = computeGameHash(gameDir);
+
+    const legacyDir = path.join(addonDataDir, 'backups', gameHash);
+    await fs.mkdir(legacyDir, { recursive: true });
+    await fs.writeFile(path.join(legacyDir, 'manifest.json'), '{}', 'utf8');
+
+    let httpCalls = 0;
+    const { url } = await startMockServer((_req, body, res) => {
+      httpCalls += 1;
+      const items = parseOpenAiRequestItems(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(buildOpenAiResponse(items.map((it) => ({ id: it.id, text: 'Translated' }))));
     });
 
-    await ensureBackup(addonDataDir, gameDir, 'data', ['System.json', 'Map001.json']);
-    await fs.writeFile(path.join(dataDir, 'System.json'), JSON.stringify({ gameTitle: 'Mutated' }));
-
-    const progressEvents: ProgressEvent[] = [];
-    const cmd: RestoreCommand = {
-      kind: 'restore',
+    const cmd: TranslateCommand = {
+      kind: 'translate',
       verbosity: 'normal',
       gameDir,
       addonDataDir,
+      targetLang: 'en',
+      providerConfig: { provider: 'openai', baseUrl: url, model: 'gpt-4o-mini' },
+      maxLineWidth: 52,
+      concurrency: 1,
     };
 
-    await runRestoreAction(cmd, { progress: (ev) => progressEvents.push(ev) });
+    // (a) Existing legacy backup rejects with actionable message
+    await expect(runTranslateAction(cmd, { progress: () => {} })).rejects.toThrow(
+      new RegExp(`backups/${gameHash}/.*manifest\\.json.*files/`)
+    );
+    expect(httpCalls).toBe(0);
+    expect(await fs.readdir(gameDir)).not.toContain('data.yumeshelf-lang-en');
+    expect(await fs.readFile(path.join(dataDir, 'System.json'), 'utf8')).toBe(originalSystem);
 
-    expect(await fs.readFile(path.join(dataDir, 'System.json'), 'utf8')).toBe(origSystem);
-    expect(await fs.readFile(path.join(dataDir, 'Map001.json'), 'utf8')).toBe(origMap);
-    const terminal = progressEvents.at(-1)!;
-    expect(terminal.percent).toBe(100);
-    expect(terminal.step).toContain('2');
+    // (b) Non-ENOENT lstatFn error on inner candidateLegacyBackupDir fails closed
+    const innerLstatErr = async (targetPath: string) => {
+      if (targetPath.includes(path.join('backups', gameHash))) {
+        throw Object.assign(new Error('inner EACCES'), { code: 'EACCES' });
+      }
+      return fs.lstat(targetPath);
+    };
+    await expect(
+      runTranslateAction(cmd, { progress: () => {}, lstatFn: innerLstatErr })
+    ).rejects.toMatchObject({ code: 'EACCES' });
+
+    // (b2) Non-ENOENT lstatFn error on outer addonDataDir fails closed
+    const outerLstatErr = async (targetPath: string) => {
+      if (path.resolve(targetPath) === path.resolve(addonDataDir)) {
+        throw Object.assign(new Error('outer ENOTDIR'), { code: 'ENOTDIR' });
+      }
+      return fs.lstat(targetPath);
+    };
+    await expect(
+      runTranslateAction(cmd, { progress: () => {}, lstatFn: outerLstatErr })
+    ).rejects.toMatchObject({ code: 'ENOTDIR' });
+
+    // (c) Non-existent addonDataDir skips pre-flight cleanly and lazily creates addonDataDir
+    const missingAddonDataDir = path.join(await makeTempDir('rpgm-missing-data-'), 'nested-addon-data');
+    const missingCmd: TranslateCommand = { ...cmd, addonDataDir: missingAddonDataDir };
+    const observedLstatPaths: string[] = [];
+    const spyLstat = async (targetPath: string) => {
+      observedLstatPaths.push(targetPath);
+      return fs.lstat(targetPath);
+    };
+
+    await runTranslateAction(missingCmd, { progress: () => {}, lstatFn: spyLstat });
+    expect(httpCalls).toBe(1);
+    const sidecarSystem = JSON.parse(
+      await fs.readFile(path.join(gameDir, 'data.yumeshelf-lang-en', 'System.json'), 'utf8')
+    ) as { gameTitle: string };
+    expect(sidecarSystem.gameTitle).toBe('Translated');
+    await expect(fs.stat(missingAddonDataDir)).resolves.toBeDefined();
+    expect(observedLstatPaths.some((p) => p.endsWith(path.join('data', 'System.json')))).toBe(true);
   });
 
-  it('clears cache for this-game and all scopes and emits terminal percent:100 updates', async () => {
-    const addonDataDir = await makeTempDir('rpgm-clear-data-');
-    const gameA = await makeTempDir('rpgm-clear-gameA-');
-    const gameB = await makeTempDir('rpgm-clear-gameB-');
-
-    const cacheA = new TranslationCache({
-      addonDataDir,
-      gameDir: gameA,
-      targetLang: 'en',
-      keyInput: { provider: 'google-gtx' },
+  it('wires --source-lang through OpenAI userPayload (not system message) and isolates cache filenames', async () => {
+    const gameDir = await makeTempDir('rpgm-srclang-game-');
+    const addonDataDir = await makeTempDir('rpgm-srclang-data-');
+    await seedMzGame(gameDir, {
+      'System.json': JSON.stringify({ gameTitle: '勇者の物語' }),
     });
-    cacheA.set('a', 'A');
-    await cacheA.waitForIdle();
 
-    const cacheB = new TranslationCache({
-      addonDataDir,
-      gameDir: gameB,
-      targetLang: 'en',
-      keyInput: { provider: 'google-gtx' },
+    const requests: Array<{ messages: Array<{ role: string; content: string }> }> = [];
+    const { url } = await startMockServer((_req, body, res) => {
+      const parsed = JSON.parse(body) as { messages: Array<{ role: string; content: string }> };
+      requests.push(parsed);
+      const items = parseOpenAiRequestItems(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(buildOpenAiResponse(items.map((it) => ({ id: it.id, text: 'Hero Story' }))));
     });
-    cacheB.set('b', 'B');
-    await cacheB.waitForIdle();
 
-    // 1. scope: 'this-game' removes only gameA
-    const thisGameEvents: ProgressEvent[] = [];
-    await runClearCacheAction(
-      {
-        kind: 'clear-cache',
-        verbosity: 'normal',
-        addonDataDir,
-        scope: 'this-game',
-        gameDir: gameA,
-      },
-      { progress: (ev) => thisGameEvents.push(ev) }
+    const baseCmd: TranslateCommand = {
+      kind: 'translate',
+      verbosity: 'normal',
+      gameDir,
+      addonDataDir,
+      targetLang: 'en',
+      sourceLang: 'ja-JP',
+      providerConfig: { provider: 'openai', baseUrl: url, model: 'gpt-4o-mini' },
+      maxLineWidth: 52,
+      concurrency: 1,
+    };
+
+    await runTranslateAction(baseCmd, { progress: () => {} });
+    const systemMsg1 = requests[0].messages.find((m) => m.role === 'system');
+    const userPayload1 = JSON.parse(
+      requests[0].messages.find((m) => m.role === 'user')!.content
+    ) as { sourceLang?: string };
+    expect(userPayload1.sourceLang).toBe('ja-jp');
+    expect(systemMsg1?.content).not.toContain('ja-jp');
+
+    // Second run with sourceLang: undefined misses the ja-jp cache and writes legacy auto cache file
+    await runTranslateAction({ ...baseCmd, sourceLang: undefined }, { progress: () => {} });
+    expect(requests).toHaveLength(2);
+    const userPayload2 = JSON.parse(
+      requests[1].messages.find((m) => m.role === 'user')!.content
+    ) as { sourceLang?: string };
+    expect(userPayload2.sourceLang).toBeUndefined();
+
+    const cacheDir = path.join(addonDataDir, 'cache', computeGameHash(gameDir));
+    const cacheFiles = await fs.readdir(cacheDir);
+    expect(cacheFiles.some((f) => f.endsWith('.src-ja-jp.json'))).toBe(true);
+    expect(cacheFiles.some((f) => f.endsWith('-en.json'))).toBe(true);
+  });
+
+  it('redacts OPENAI_API_KEY echoed in --model out of .yumeshelf-item.json and respects --quiet for emitWarning', async () => {
+    const gameDir = await makeTempDir('rpgm-redact-desc-game-');
+    const addonDataDir = await makeTempDir('rpgm-redact-desc-data-');
+    const apiKey = 'sk-leaked-in-model-9999';
+    await seedMzGame(gameDir, {
+      'System.json': JSON.stringify({ gameTitle: 'タイトル' }),
+    });
+
+    const { url } = await startMockServer((_req, body, res) => {
+      const items = parseOpenAiRequestItems(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(buildOpenAiResponse(items.map((it) => ({ id: it.id, text: 'Title' }))));
+    });
+
+    const cmd: TranslateCommand = {
+      kind: 'translate',
+      verbosity: 'quiet',
+      gameDir,
+      addonDataDir,
+      targetLang: 'en',
+      providerConfig: { provider: 'openai', baseUrl: url, model: `model-${apiKey}`, apiKey },
+      maxLineWidth: 52,
+      concurrency: 1,
+    };
+
+    const warnings: string[] = [];
+    await runTranslateAction(cmd, {
+      progress: () => {},
+      warnFn: (msg) => warnings.push(msg),
+    });
+
+    const descriptorRaw = await fs.readFile(
+      path.join(gameDir, 'data.yumeshelf-lang-en', '.yumeshelf-item.json'),
+      'utf8'
+    );
+    expect(descriptorRaw).not.toContain(apiKey);
+    expect(descriptorRaw).toContain('[REDACTED]');
+    expect(warnings).toHaveLength(0);
+  });
+
+  it('parseCliArgs rejects CON, separator-prefixed lang flags, invalid --model, and control chars in API keys', () => {
+    const base = [
+      'translate',
+      '--game-dir',
+      '/tmp/game',
+      '--addon-data-dir',
+      '/tmp/data',
+      '--provider',
+      'openai',
+    ];
+
+    for (const badTarget of ['CON', 'con', 'en.', '-ja', '_en', '--', '__']) {
+      expect(() => parseCliArgs([...base, '--target-lang', badTarget], {})).toThrow(CliUsageError);
+    }
+    for (const badSource of ['-ja', '_en', '--', '__']) {
+      expect(() =>
+        parseCliArgs([...base, '--target-lang', 'en', '--source-lang', badSource], {})
+      ).toThrow(CliUsageError);
+    }
+    expect(() =>
+      parseCliArgs([...base, '--target-lang', 'en', '--source-lang=-ja'], {})
+    ).toThrow(CliUsageError);
+
+    expect(() =>
+      parseCliArgs([...base, '--target-lang', 'en', '--model', 'bad\nmodel'], {})
+    ).toThrow(CliUsageError);
+    expect(() =>
+      parseCliArgs([...base, '--target-lang', 'en', '--model', 'm'.repeat(1025)], {})
+    ).toThrow(CliUsageError);
+
+    expect(() =>
+      parseCliArgs([...base, '--target-lang', 'en'], { OPENAI_API_KEY: 'sk-bad\r\nkey' })
+    ).toThrow(CliUsageError);
+    expect(() =>
+      parseCliArgs(
+        [
+          'translate',
+          '--game-dir',
+          '/tmp/game',
+          '--addon-data-dir',
+          '/tmp/data',
+          '--provider',
+          'deepl',
+          '--target-lang',
+          'en',
+        ],
+        { DEEPL_API_KEY: 'dk-bad\u0000key' }
+      )
+    ).toThrow(CliUsageError);
+  });
+});
+
+describe('runTranslateAction plugins.js integration', () => {
+  it('threads custom MPP_ChoiceEX choiceHelpCommands through both Phase 1 and Phase 3 in runTranslateAction', async () => {
+    const gameDir = await makeTempDir('rpgm-mpp-game-');
+    const addonDataDir = await makeTempDir('rpgm-mpp-data-');
+
+    const jsDir = path.join(gameDir, 'js');
+    await fs.mkdir(jsDir, { recursive: true });
+    await fs.writeFile(
+      path.join(jsDir, 'plugins.js'),
+      'var $plugins = [{"name":"MPP_ChoiceEX","status":true,"parameters":{"Event Comment":"{\\"ChoiceHelp\\":\\"CustomHelp\\"}"}}];',
+      'utf8'
     );
 
-    await expect(fs.stat(cacheA.cachePath)).rejects.toThrow();
-    await expect(fs.stat(cacheB.cachePath)).resolves.toBeDefined();
-    expect(thisGameEvents.at(-1)).toEqual({
-      percent: 100,
-      step: 'Cleared translation cache (this-game)',
+    const map001 = {
+      displayName: '',
+      events: [
+        null,
+        {
+          id: 1,
+          pages: [
+            {
+              list: [
+                { code: 108, indent: 0, parameters: ['CustomHelp'] },
+                { code: 408, indent: 0, parameters: ['選択肢の説明'] },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    await seedMzGame(gameDir, {
+      'System.json': JSON.stringify({ gameTitle: 'Game' }),
+      'Map001.json': JSON.stringify(map001),
     });
 
-    // 2. scope: 'all' removes remaining gameB cache
-    const allEvents: ProgressEvent[] = [];
-    await runClearCacheAction(
-      {
-        kind: 'clear-cache',
-        verbosity: 'normal',
-        addonDataDir,
-        scope: 'all',
+    const seenTexts: string[] = [];
+    const { url } = await startMockServer((_req, body, res) => {
+      const items = parseOpenAiRequestItems(body);
+      for (const item of items) seenTexts.push(item.text);
+      const translated = items.map((item) => ({
+        id: item.id,
+        text: item.text === '選択肢の説明' ? 'Choice description' : item.text,
+      }));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(buildOpenAiResponse(translated));
+    });
+
+    const cmd: TranslateCommand = {
+      kind: 'translate',
+      gameDir,
+      addonDataDir,
+      targetLang: 'en',
+      concurrency: 1,
+      maxLineWidth: 52,
+      verbosity: 'normal',
+      providerConfig: {
+        provider: 'openai',
+        baseUrl: url,
+        model: DEFAULT_OPENAI_MODEL,
+        apiKey: 'sk-test-mpp',
       },
-      { progress: (ev) => allEvents.push(ev) }
-    );
+    };
 
-    await expect(fs.stat(cacheB.cachePath)).rejects.toThrow();
-    expect(allEvents.at(-1)).toEqual({
-      percent: 100,
-      step: 'Cleared translation cache (all)',
+    await runTranslateAction(cmd, { progress: () => {} });
+
+    expect(seenTexts).toContain('選択肢の説明');
+
+    const sidecarMapPath = path.join(gameDir, 'data.yumeshelf-lang-en', 'Map001.json');
+    const patchedMap = JSON.parse(await fs.readFile(sidecarMapPath, 'utf8')) as typeof map001;
+    expect(patchedMap.events[1]!.pages[0].list).toEqual([
+      { code: 108, indent: 0, parameters: ['CustomHelp'] },
+      { code: 408, indent: 0, parameters: ['Choice description'] },
+    ]);
+  });
+
+  it('emits redacted plugins.js warning in normal verbosity and suppresses it in quiet verbosity', async () => {
+    const gameDir = await makeTempDir('rpgm-mpp-warn-game-');
+    const addonDataDir = await makeTempDir('rpgm-mpp-warn-data-');
+    const jsDir = path.join(gameDir, 'js');
+    await fs.mkdir(jsDir, { recursive: true });
+    await fs.writeFile(path.join(jsDir, 'plugins.js'), 'var $plugins = [broken];', 'utf8');
+
+    await seedMzGame(gameDir, {
+      'System.json': JSON.stringify({ gameTitle: 'Game' }),
     });
+
+    const { url } = await startMockServer((_req, body, res) => {
+      const items = parseOpenAiRequestItems(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(buildOpenAiResponse(items));
+    });
+
+    const normalWarnings: string[] = [];
+    await runTranslateAction(
+      {
+        kind: 'translate',
+        gameDir,
+        addonDataDir,
+        targetLang: 'en',
+        concurrency: 1,
+        maxLineWidth: 52,
+        verbosity: 'normal',
+        providerConfig: {
+          provider: 'openai',
+          baseUrl: url,
+          model: DEFAULT_OPENAI_MODEL,
+          apiKey: 'sk-test-warn',
+        },
+      },
+      { progress: () => {}, warnFn: (msg) => normalWarnings.push(msg) }
+    );
+    expect(normalWarnings.some((w) => w.includes('plugins.js') && w.includes('JSON parse error'))).toBe(true);
+
+    const quietWarnings: string[] = [];
+    await runTranslateAction(
+      {
+        kind: 'translate',
+        gameDir,
+        addonDataDir,
+        targetLang: 'en',
+        concurrency: 1,
+        maxLineWidth: 52,
+        verbosity: 'quiet',
+        providerConfig: {
+          provider: 'openai',
+          baseUrl: url,
+          model: DEFAULT_OPENAI_MODEL,
+          apiKey: 'sk-test-warn',
+        },
+      },
+      { progress: () => {}, warnFn: (msg) => quietWarnings.push(msg) }
+    );
+    expect(quietWarnings).toHaveLength(0);
   });
 });

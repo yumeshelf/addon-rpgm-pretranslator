@@ -10,6 +10,10 @@ export interface RedactorOptions {
 }
 
 const AUTH_HEADER_RE = /Authorization["']?\s*[:=]\s*["']?[A-Za-z0-9_-]+\s+[^\s"',}]+/gi;
+// Excludes quotes to avoid crossing JSON/quoted string boundaries; explicit secrets are already scrubbed by secretRegexes above.
+const URL_USERINFO_RE = /(https?:\/\/)[^/\s?#"']+@/gi;
+const SENSITIVE_QUERY_PARAM_RE =
+  /([?&](?:api[_-]?key|key|token|access[_-]?token|auth[_-]?key|secret)=)[^&#\s"']+/gi;
 const GENERIC_WIN_USER_PATH_RE =
   /(?:file:\/\/\/|(?<![A-Za-z0-9_]))[A-Za-z]:(?:\\+|\/+)Users(?:\\+|\/+)[^\\/\s"']+/gi;
 const GENERIC_MAC_USER_PATH_RE = /(?:file:\/\/)?\/Users\/[^/\s"']+/g;
@@ -105,6 +109,8 @@ export function createSecretRedactor(options: RedactorOptions): (text: string) =
     }
 
     out = out.replace(AUTH_HEADER_RE, 'Authorization: [REDACTED]');
+    out = out.replace(URL_USERINFO_RE, '$1[REDACTED]@');
+    out = out.replace(SENSITIVE_QUERY_PARAM_RE, '$1[REDACTED]');
 
     for (const re of pathRegexes) {
       out = out.replace(re, '[REDACTED_PATH]');

@@ -1,12 +1,11 @@
+import { FORBIDDEN_KEYS } from '../utils/validation.js';
 import type { ExtractionUnit } from './extractor.js';
+import type { WireMetadata } from './layout.js';
+import { formatGameMessageAdd, formatPlugin356Text } from './plugin-commands.js';
 import { unshieldSegment, type TranslatableShieldResult } from './token-shielder.js';
 import { wordWrapShielded } from './word-wrap.js';
 
-export interface WireMetadata {
-  readonly hasBom: boolean;
-  readonly lineEnding: '\r\n' | '\n';
-  readonly indent: number | null;
-}
+export type { WireMetadata };
 
 export interface PatchGameJsonResult {
   readonly buffer: Buffer;
@@ -17,15 +16,30 @@ type DialogueBlockUnit = Extract<ExtractionUnit, { readonly kind: 'event-dialogu
 
 const UTF8_BOM = Buffer.from([0xef, 0xbb, 0xbf]);
 
-function isRecordOrArray(value: unknown): value is Record<string | number, unknown> {
-  return typeof value === 'object' && value !== null;
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function getAtPath(root: unknown, pathSegments: readonly (string | number)[]): unknown {
   let curr: unknown = root;
   for (const seg of pathSegments) {
-    if (!isRecordOrArray(curr)) return undefined;
-    curr = curr[seg];
+    if (Array.isArray(curr)) {
+      if (typeof seg !== 'number' || !Number.isInteger(seg) || seg < 0 || seg >= curr.length) {
+        return undefined;
+      }
+      curr = curr[seg];
+    } else if (isPlainObject(curr)) {
+      if (
+        typeof seg !== 'string' ||
+        FORBIDDEN_KEYS.has(seg) ||
+        !Object.prototype.hasOwnProperty.call(curr, seg)
+      ) {
+        return undefined;
+      }
+      curr = curr[seg];
+    } else {
+      return undefined;
+    }
   }
   return curr;
 }
@@ -38,12 +52,45 @@ function setAtPath(
   if (pathSegments.length === 0) return false;
   let curr: unknown = root;
   for (let i = 0; i < pathSegments.length - 1; i++) {
-    if (!isRecordOrArray(curr)) return false;
-    curr = curr[pathSegments[i]];
+    const seg = pathSegments[i];
+    if (Array.isArray(curr)) {
+      if (typeof seg !== 'number' || !Number.isInteger(seg) || seg < 0 || seg >= curr.length) {
+        return false;
+      }
+      curr = curr[seg];
+    } else if (isPlainObject(curr)) {
+      if (
+        typeof seg !== 'string' ||
+        FORBIDDEN_KEYS.has(seg) ||
+        !Object.prototype.hasOwnProperty.call(curr, seg)
+      ) {
+        return false;
+      }
+      curr = curr[seg];
+    } else {
+      return false;
+    }
   }
-  if (!isRecordOrArray(curr)) return false;
-  curr[pathSegments[pathSegments.length - 1]] = value;
-  return true;
+  const last = pathSegments[pathSegments.length - 1];
+  if (Array.isArray(curr)) {
+    if (typeof last !== 'number' || !Number.isInteger(last) || last < 0 || last >= curr.length) {
+      return false;
+    }
+    curr[last] = value;
+    return true;
+  }
+  if (isPlainObject(curr)) {
+    if (
+      typeof last !== 'string' ||
+      FORBIDDEN_KEYS.has(last) ||
+      !Object.prototype.hasOwnProperty.call(curr, last)
+    ) {
+      return false;
+    }
+    curr[last] = value;
+    return true;
+  }
+  return false;
 }
 
 function resolveTranslatedSpeakers(
@@ -109,7 +156,7 @@ export function patchGameJson(
     { readonly listPath: readonly (string | number)[]; readonly blocks: DialogueBlockUnit[] }
   >();
 
-  // Phase 1: Non-length-changing patches (db-field, event-scalar, event-choice)
+  // Phase 1: Non-length-changing patches (exhaustive ADT dispatch)
   for (const unit of units) {
     if (unit.kind === 'event-dialogue-block') {
       const key = JSON.stringify(unit.listPath);
@@ -127,28 +174,78 @@ export function patchGameJson(
       continue;
     }
 
-    if (unit.kind === 'db-field') {
-      const prev = getAtPath(root, unit.path);
-      if (typeof prev === 'string' && prev !== resolved.text) {
-        if (setAtPath(root, unit.path, resolved.text)) {
-          changed = true;
+    switch (unit.kind) {
+      case 'db-field': {
+        const prev = getAtPath(root, unit.path);
+        if (typeof prev === 'string' && prev !== resolved.text) {
+          if (setAtPath(root, unit.path, resolved.text)) {
+            changed = true;
+          }
         }
+        break;
       }
-    } else if (unit.kind === 'event-scalar') {
-      const paramPath = [...unit.listPath, unit.commandIndex, 'parameters', unit.paramIndex];
-      const prev = getAtPath(root, paramPath);
-      if (typeof prev === 'string' && prev !== resolved.text) {
-        if (setAtPath(root, paramPath, resolved.text)) {
-          changed = true;
+      case 'event-scalar': {
+        const paramPath = [...unit.listPath, unit.commandIndex, 'parameters', unit.paramIndex];
+        const prev = getAtPath(root, paramPath);
+        if (typeof prev === 'string' && prev !== resolved.text) {
+          if (setAtPath(root, paramPath, resolved.text)) {
+            changed = true;
+          }
         }
+        break;
       }
-    } else if (unit.kind === 'event-choice') {
-      const choicePath = [...unit.listPath, unit.commandIndex, 'parameters', 0, unit.choiceIndex];
-      const prev = getAtPath(root, choicePath);
-      if (typeof prev === 'string' && prev !== resolved.text) {
-        if (setAtPath(root, choicePath, resolved.text)) {
-          changed = true;
+      case 'event-choice': {
+        const choicePath = [...unit.listPath, unit.commandIndex, 'parameters', 0, unit.choiceIndex];
+        const prev = getAtPath(root, choicePath);
+        if (typeof prev === 'string' && prev !== resolved.text) {
+          if (setAtPath(root, choicePath, resolved.text)) {
+            changed = true;
+          }
         }
+        break;
+      }
+      case 'event-plugin-357-arg': {
+        if (FORBIDDEN_KEYS.has(unit.argKey)) break;
+        const params3Path = [...unit.listPath, unit.commandIndex, 'parameters', 3];
+        const params3 = getAtPath(root, params3Path);
+        if (!isPlainObject(params3) || !Object.prototype.hasOwnProperty.call(params3, unit.argKey)) {
+          break;
+        }
+        const argPath = [...params3Path, unit.argKey];
+        const prev = params3[unit.argKey];
+        if (typeof prev === 'string' && prev !== resolved.text) {
+          if (setAtPath(root, argPath, resolved.text)) {
+            changed = true;
+          }
+        }
+        break;
+      }
+      case 'event-plugin-356-text': {
+        const paramPath = [...unit.listPath, unit.commandIndex, 'parameters', 0];
+        const prev = getAtPath(root, paramPath);
+        const nextCmd = formatPlugin356Text(unit, resolved.text);
+        if (typeof prev === 'string' && prev !== nextCmd) {
+          if (setAtPath(root, paramPath, nextCmd)) {
+            changed = true;
+          }
+        }
+        break;
+      }
+      case 'event-script-message-add': {
+        const paramPath = [...unit.listPath, unit.commandIndex, 'parameters', 0];
+        const prev = getAtPath(root, paramPath);
+        const nextCmd = formatGameMessageAdd(unit, resolved.text);
+        if (typeof prev === 'string' && prev !== nextCmd) {
+          if (setAtPath(root, paramPath, nextCmd)) {
+            changed = true;
+          }
+        }
+        break;
+      }
+      default: {
+        const _exhaustive: never = unit;
+        void _exhaustive;
+        break;
       }
     }
   }
@@ -210,7 +307,7 @@ export function patchGameJson(
         listModified = true;
         for (const line of finalLines) {
           newList.push({
-            code: 401,
+            code: block.commandCode,
             indent: block.indent,
             parameters: [line],
           });

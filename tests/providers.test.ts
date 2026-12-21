@@ -926,4 +926,130 @@ describe('SSRF endpoint guard, loopback predicate, and secret redactor', () => {
     expect(formatted).not.toContain(rawSecret);
     expect(formatted).not.toContain('RJ123456');
   });
+
+  it('scrubs URL userinfo and sensitive query params while preserving emails, benign URLs, and compact JSON boundaries', () => {
+    const redact = createSecretRedactor({});
+
+    // URL_USERINFO_RE including unescaped '@' in password
+    const credUrl = 'Failed hitting https://user:p@ss@api.example.com/v1/chat';
+    const redCred = redact(credUrl);
+    expect(redCred).toBe('Failed hitting https://[REDACTED]@api.example.com/v1/chat');
+    expect(redact(redCred)).toBe(redCred); // idempotent
+
+    // SENSITIVE_QUERY_PARAM_RE preserving non-sensitive params and #frag
+    const queryUrl =
+      'GET https://api.example.com/v1?API_KEY=k1&apiKey=k2&key=k3&token=t4&access_token=t5&auth_key=k6&secret=s7&page=2#frag';
+    const redQuery = redact(queryUrl);
+    expect(redQuery).toContain('API_KEY=[REDACTED]');
+    expect(redQuery).toContain('apiKey=[REDACTED]');
+    expect(redQuery).toContain('key=[REDACTED]');
+    expect(redQuery).toContain('token=[REDACTED]');
+    expect(redQuery).toContain('access_token=[REDACTED]');
+    expect(redQuery).toContain('auth_key=[REDACTED]');
+    expect(redQuery).toContain('secret=[REDACTED]');
+    expect(redQuery).toContain('&page=2#frag');
+    expect(redact(redQuery)).toBe(redQuery); // idempotent
+
+    // Double-quoted compact JSON with benign URL and email returned unmodified
+    const doubleQuotedJson = '{"url":"https://api.example.com/v1","email":"user@example.com"}';
+    expect(redact(doubleQuotedJson)).toBe(doubleQuotedJson);
+
+    // Single-quoted compact string with no intervening whitespace returned unmodified
+    const singleQuoted = "{'url':'https://api.example.com/v1','email':'user@example.com'}";
+    expect(redact(singleQuoted)).toBe(singleQuoted);
+
+    // Mixed compact JSON: benign URL preserved while credentialed URL is redacted
+    const mixedJson =
+      '{"ok":"https://api.example.com/v1","bad":"https://alice:pw@secret.example.com/v1","email":"user@example.com"}';
+    const redMixed = redact(mixedJson);
+    expect(redMixed).toContain('"ok":"https://api.example.com/v1"');
+    expect(redMixed).toContain('"bad":"https://[REDACTED]@secret.example.com/v1"');
+    expect(redMixed).toContain('"email":"user@example.com"');
+    expect(redact(redMixed)).toBe(redMixed);
+
+    // Plain emails and benign URLs stay intact
+    const benign = 'Contact user@example.com or visit https://api.openai.com/v1';
+    expect(redact(benign)).toBe(benign);
+  });
+
+  it('validates and forwards sourceLang across all 3 providers with OPENAI_PROMPT_VERSION v2', async () => {
+    expect(OPENAI_PROMPT_VERSION).toBe('v2');
+    const hashV1 = computeModelHash({
+      provider: 'openai',
+      normalizedBaseUrl: DEFAULT_OPENAI_BASE_URL,
+      modelId: 'gpt-4o-mini',
+      promptVersion: 'v1',
+    });
+    const hashV2 = computeModelHash({
+      provider: 'openai',
+      normalizedBaseUrl: DEFAULT_OPENAI_BASE_URL,
+      modelId: 'gpt-4o-mini',
+      promptVersion: OPENAI_PROMPT_VERSION,
+    });
+    expect(hashV2).not.toBe(hashV1);
+
+    const fetchSpy = vi.fn();
+    const openaiInvalid = new OpenAICompatibleProvider({ apiKey: 'sk-test', fetchFn: fetchSpy });
+    const gtxInvalid = new GoogleGtxProvider({ fetchFn: fetchSpy });
+    const deeplInvalid = new DeepLProvider({ apiKey: 'dk:fx', fetchFn: fetchSpy });
+
+    for (const badSource of ['-ja', '-en', '_en', '--', '__']) {
+      for (const batch of [['hello'], []]) {
+        await expect(
+          openaiInvalid.translateBatch(batch, { targetLang: 'en', sourceLang: badSource })
+        ).rejects.toThrow(RangeError);
+        await expect(
+          gtxInvalid.translateBatch(batch, { targetLang: 'en', sourceLang: badSource })
+        ).rejects.toThrow(RangeError);
+        await expect(
+          deeplInvalid.translateBatch(batch, { targetLang: 'en', sourceLang: badSource })
+        ).rejects.toThrow(RangeError);
+      }
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // OpenAI: userPayload only, omitted when 'auto'
+    const openAiBodies: Array<{ messages: Array<{ role: string; content: string }> }> = [];
+    const openai = new OpenAICompatibleProvider({
+      apiKey: 'sk-test',
+      fetchFn: vi.fn(async (_url, init) => {
+        openAiBodies.push(JSON.parse(String(init?.body)));
+        return jsonResponse({
+          choices: [{ message: { content: JSON.stringify({ items: [{ id: 0, text: 'Hi' }] }) } }],
+        });
+      }),
+    });
+    await openai.translateBatch(['こんにちは'], { targetLang: 'en', sourceLang: '  AUTO  ' });
+    await openai.translateBatch(['こんにちは'], { targetLang: 'en', sourceLang: 'ja-JP' });
+    expect(JSON.parse(openAiBodies[0].messages[1].content).sourceLang).toBeUndefined();
+    expect(JSON.parse(openAiBodies[1].messages[1].content).sourceLang).toBe('ja-jp');
+    expect(openAiBodies[1].messages[0].content).not.toContain('ja-jp');
+
+    // Google GTX: forwards normalized sourceLang (default 'auto')
+    const gtxUrls: string[] = [];
+    const gtx = new GoogleGtxProvider({
+      fetchFn: vi.fn(async (url) => {
+        gtxUrls.push(String(url));
+        return jsonResponse([[['Hi', 'こんにちは']]]);
+      }),
+    });
+    await gtx.translateBatch(['こんにちは'], { targetLang: 'en' });
+    await gtx.translateBatch(['こんにちは'], { targetLang: 'en', sourceLang: 'JA' });
+    expect(gtxUrls[0]).toContain('&sl=auto&');
+    expect(gtxUrls[1]).toContain('&sl=ja&');
+
+    // DeepL: omits source_lang when 'auto', strips subtag to uppercase base lang when explicit
+    const deeplBodies: Array<Record<string, unknown>> = [];
+    const deepl = new DeepLProvider({
+      apiKey: 'dk:fx',
+      fetchFn: vi.fn(async (_url, init) => {
+        deeplBodies.push(JSON.parse(String(init?.body)));
+        return jsonResponse({ translations: [{ text: 'Hi' }] });
+      }),
+    });
+    await deepl.translateBatch(['こんにちは'], { targetLang: 'en', sourceLang: '  AUTO  ' });
+    await deepl.translateBatch(['こんにちは'], { targetLang: 'en', sourceLang: 'ja-JP' });
+    expect(deeplBodies[0]['source_lang']).toBeUndefined();
+    expect(deeplBodies[1]['source_lang']).toBe('JA');
+  });
 });
