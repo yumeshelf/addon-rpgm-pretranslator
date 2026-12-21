@@ -1,3 +1,5 @@
 node_modules/
 dist/
 .scratch/
+.agents/
+skills-lock.json
