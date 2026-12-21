@@ -36,6 +36,31 @@ interface ManifestVariant {
   readonly sha256?: string;
 }
 
+interface ManifestDirectorySwap {
+  readonly itemCategoryId: string;
+  readonly selectionSettingKey: string;
+  readonly targetCandidates: readonly string[];
+}
+
+interface ManifestItemCategory {
+  readonly id: string;
+  readonly label: string;
+  readonly kind: string;
+  readonly root: string;
+  readonly patterns?: readonly string[];
+  readonly paths?: readonly string[];
+  readonly descriptorFile?: string;
+  readonly selectableAs?: string;
+}
+
+interface ManifestConfigField {
+  readonly key: string;
+  readonly type: string;
+  readonly label: string;
+  readonly required?: boolean;
+  readonly options?: readonly string[];
+}
+
 interface ManifestDoc {
   readonly manifestVersion: number;
   readonly id: string;
@@ -44,8 +69,13 @@ interface ManifestDoc {
   readonly author: string;
   readonly description: string;
   readonly category: string;
-  readonly strategy: string;
+  readonly strategy?: string;
   readonly minAppVersion: string;
+  readonly cleanOnExitDefault?: boolean;
+  readonly pinnedActions?: readonly string[];
+  readonly directorySwap?: ManifestDirectorySwap;
+  readonly itemsSchema?: readonly ManifestItemCategory[];
+  readonly configSchema?: readonly ManifestConfigField[];
   readonly engineCompatibility: readonly { readonly tag: string; readonly variants?: readonly string[] }[];
   readonly variants: readonly ManifestVariant[];
   readonly credentialsSchema: readonly {
@@ -93,13 +123,53 @@ describe('manifest.json & registry/rpgm-pretranslator.json contract', () => {
     fs.readFileSync(path.join(REPO_ROOT, 'registry', 'rpgm-pretranslator.json'), 'utf8')
   ) as ManifestDoc;
 
-  it('conforms to YumeShelf manifestVersion 1 task schema and omits self-hash fields in local manifest', () => {
+  it('conforms to YumeShelf capability-based manifest schema (no strategy) and omits self-hash fields in local manifest', () => {
     expect(localManifest.manifestVersion).toBe(1);
     expect(localManifest.id).toBe('rpgm-pretranslator');
     expect(localManifest.version).toBe(pkg.version);
-    expect(localManifest.strategy).toBe('task');
+    expect(localManifest.strategy).toBeUndefined();
     expect(localManifest.category).toBe('translation');
-    expect(localManifest.minAppVersion).toBe('3.1.0');
+    expect(localManifest.minAppVersion).toBe('3.2.0');
+    expect(localManifest.cleanOnExitDefault).toBe(false);
+    expect(localManifest.pinnedActions).toEqual(['actions_tab']);
+    expect(localManifest.directorySwap).toEqual({
+      itemCategoryId: 'translations',
+      selectionSettingKey: 'activeTranslation',
+      targetCandidates: ['data', 'www/data', 'bin/data', 'bin/www/data'],
+    });
+    expect(localManifest.itemsSchema).toEqual([
+      {
+        id: 'translations',
+        label: 'Translations',
+        kind: 'directory-pattern',
+        root: 'gameDir',
+        patterns: [
+          'data.yumeshelf-lang-*',
+          'www/data.yumeshelf-lang-*',
+          'bin/data.yumeshelf-lang-*',
+          'bin/www/data.yumeshelf-lang-*',
+        ],
+        descriptorFile: '.yumeshelf-item.json',
+        selectableAs: 'activeTranslation',
+      },
+      {
+        id: 'cache',
+        label: 'Translation Cache',
+        kind: 'path',
+        root: 'addonDataDir',
+        paths: ['cache/{{gameHash}}'],
+      },
+    ]);
+    expect(localManifest.configSchema).toEqual([
+      {
+        key: 'activeTranslation',
+        type: 'select',
+        label: 'Active Translation',
+        required: false,
+      },
+    ]);
+    expect(localManifest.configSchema?.[0]?.options).toBeUndefined();
+    expect(localManifest.description.toLowerCase()).not.toContain('immutable');
     expect(localManifest.engineCompatibility).toEqual([{ tag: 'RPGM', variants: ['mv', 'mz'] }]);
 
     expect(localManifest.variants).toHaveLength(1);
@@ -125,7 +195,7 @@ describe('manifest.json & registry/rpgm-pretranslator.json contract', () => {
       expect(cred.label.trim().length).toBeGreaterThan(0);
     }
 
-    expect(localManifest.actions.map((a) => a.id)).toEqual(['translate', 'restore', 'clear-cache']);
+    expect(localManifest.actions.map((a) => a.id)).toEqual(['translate']);
     for (const action of localManifest.actions) {
       expect(action.label.trim().length).toBeGreaterThan(0);
       expect(action.progressFormat).toBe('json-stream');
@@ -133,6 +203,24 @@ describe('manifest.json & registry/rpgm-pretranslator.json contract', () => {
         expect(field.label.trim().length).toBeGreaterThan(0);
       }
     }
+    const sourceLangField = localManifest.actions[0].inputSchema?.find(
+      (f) => f.key === 'sourceLang'
+    );
+    expect(sourceLangField).toBeDefined();
+    expect(sourceLangField?.required).toBe(false);
+    expect(sourceLangField?.default).toBeUndefined();
+
+    // Registry manifest schema and description parity with local manifest
+    expect(registryManifest.strategy).toBeUndefined();
+    expect(registryManifest.version).toBe(localManifest.version);
+    expect(registryManifest.minAppVersion).toBe(localManifest.minAppVersion);
+    expect(registryManifest.cleanOnExitDefault).toBe(localManifest.cleanOnExitDefault);
+    expect(registryManifest.pinnedActions).toEqual(localManifest.pinnedActions);
+    expect(registryManifest.directorySwap).toEqual(localManifest.directorySwap);
+    expect(registryManifest.itemsSchema).toEqual(localManifest.itemsSchema);
+    expect(registryManifest.configSchema).toEqual(localManifest.configSchema);
+    expect(registryManifest.description).toBe(localManifest.description);
+    expect(registryManifest.actions).toEqual(localManifest.actions);
   });
 
   it('maintains argsTemplate <-> parseCliArgs parity for both all-populated and optional-pruned placeholders', () => {
@@ -141,8 +229,6 @@ describe('manifest.json & registry/rpgm-pretranslator.json contract', () => {
     const env = { OPENAI_API_KEY: 'sk-contract-test' };
 
     const translateAction = localManifest.actions.find((a) => a.id === 'translate')!;
-    const restoreAction = localManifest.actions.find((a) => a.id === 'restore')!;
-    const clearCacheAction = localManifest.actions.find((a) => a.id === 'clear-cache')!;
 
     // 1. All-populated translate args
     const fullTranslateArgv = interpolateTemplate(translateAction.argsTemplate, {
@@ -150,6 +236,7 @@ describe('manifest.json & registry/rpgm-pretranslator.json contract', () => {
       addonDataDir,
       provider: 'openai',
       targetLang: 'en',
+      sourceLang: 'ja',
       baseUrl: 'https://api.openai.com/v1',
       model: 'gpt-4o-mini',
       maxLineWidth: '48',
@@ -157,6 +244,7 @@ describe('manifest.json & registry/rpgm-pretranslator.json contract', () => {
     });
     const parsedFull = parseCliArgs(fullTranslateArgv, env) as TranslateCommand;
     expect(parsedFull.kind).toBe('translate');
+    expect(parsedFull.sourceLang).toBe('ja');
     expect(parsedFull.maxLineWidth).toBe(48);
     expect(parsedFull.concurrency).toBe(4);
     expect(parsedFull.providerConfig).toEqual({
@@ -166,49 +254,28 @@ describe('manifest.json & registry/rpgm-pretranslator.json contract', () => {
       apiKey: 'sk-contract-test',
     });
 
-    // 2. Optional-pruned translate args (baseUrl and model omitted)
+    // 2. Optional-pruned translate args (sourceLang, baseUrl, and model omitted)
     const prunedTranslateArgv = interpolateTemplate(translateAction.argsTemplate, {
       gameDir,
       addonDataDir,
       provider: 'openai',
       targetLang: 'en',
+      sourceLang: undefined,
       baseUrl: undefined,
       model: undefined,
       maxLineWidth: '52',
       concurrency: '3',
     });
+    expect(prunedTranslateArgv).not.toContain('--source-lang');
     expect(prunedTranslateArgv).not.toContain('--base-url');
     expect(prunedTranslateArgv).not.toContain('--model');
     const parsedPruned = parseCliArgs(prunedTranslateArgv, env) as TranslateCommand;
+    expect(parsedPruned.sourceLang).toBeUndefined();
     expect(parsedPruned.providerConfig).toEqual({
       provider: 'openai',
       baseUrl: 'https://api.openai.com/v1',
       model: 'gpt-4o-mini',
       apiKey: 'sk-contract-test',
-    });
-
-    // 3. Restore args
-    const restoreArgv = interpolateTemplate(restoreAction.argsTemplate, {
-      gameDir,
-      addonDataDir,
-    });
-    expect(parseCliArgs(restoreArgv, {})).toMatchObject({
-      kind: 'restore',
-      gameDir,
-      addonDataDir,
-    });
-
-    // 4. Clear-cache args
-    const clearArgv = interpolateTemplate(clearCacheAction.argsTemplate, {
-      gameDir,
-      addonDataDir,
-      scope: 'this-game',
-    });
-    expect(parseCliArgs(clearArgv, {})).toMatchObject({
-      kind: 'clear-cache',
-      scope: 'this-game',
-      gameDir,
-      addonDataDir,
     });
   });
 
