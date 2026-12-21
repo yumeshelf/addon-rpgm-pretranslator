@@ -43,30 +43,7 @@ export interface TranslateCommand {
   readonly concurrency: number;
 }
 
-export interface RestoreCommand {
-  readonly kind: 'restore';
-  readonly verbosity: CliVerbosity;
-  readonly gameDir: string;
-  readonly addonDataDir: string;
-}
-
-export type ClearCacheCommand =
-  | {
-      readonly kind: 'clear-cache';
-      readonly verbosity: CliVerbosity;
-      readonly addonDataDir: string;
-      readonly scope: 'this-game';
-      readonly gameDir: string;
-    }
-  | {
-      readonly kind: 'clear-cache';
-      readonly verbosity: CliVerbosity;
-      readonly addonDataDir: string;
-      readonly scope: 'all';
-      readonly gameDir?: string;
-    };
-
-export type CliCommand = TranslateCommand | RestoreCommand | ClearCacheCommand;
+export type CliCommand = TranslateCommand;
 
 const UNSIGNED_INT_RE = /^\d+$/;
 const MAX_MODEL_LENGTH = 1024;
@@ -87,7 +64,6 @@ const VALUE_FLAGS: ReadonlySet<string> = new Set([
   '--model',
   '--max-line-width',
   '--concurrency',
-  '--scope',
 ]);
 
 function parseFlagTokens(args: readonly string[]): {
@@ -319,59 +295,16 @@ export function parseCliArgs(
   env: NodeJS.ProcessEnv = process.env
 ): CliCommand {
   if (argv.length === 0) {
-    throw new CliUsageError('Missing command: expected "translate", "restore", or "clear-cache"');
+    throw new CliUsageError('Missing command: expected "translate"');
   }
 
   const command = argv[0];
-  if (command !== 'translate' && command !== 'restore' && command !== 'clear-cache') {
-    throw new CliUsageError(
-      `Unknown command "${command}": expected "translate", "restore", or "clear-cache"`
-    );
+  if (command !== 'translate') {
+    throw new CliUsageError(`Unknown command "${command}": expected "translate"`);
   }
 
   const { flags, verbosity } = parseFlagTokens(argv.slice(1));
   const addonDataDir = resolveAddonDataDir(flags, env);
-
-  if (command === 'restore') {
-    const gameDir = validateDirectoryPath('--game-dir', flags.get('--game-dir'));
-    return {
-      kind: 'restore',
-      verbosity,
-      gameDir,
-      addonDataDir,
-    };
-  }
-
-  if (command === 'clear-cache') {
-    const scope = flags.get('--scope');
-    if (scope !== 'this-game' && scope !== 'all') {
-      throw new CliUsageError(
-        `--scope must be "this-game" or "all" (got ${scope === undefined ? 'missing' : `"${scope}"`})`
-      );
-    }
-
-    if (scope === 'this-game') {
-      const gameDir = validateDirectoryPath('--game-dir', flags.get('--game-dir'));
-      return {
-        kind: 'clear-cache',
-        verbosity,
-        addonDataDir,
-        scope: 'this-game',
-        gameDir,
-      };
-    }
-
-    const gameDir = flags.has('--game-dir')
-      ? validateDirectoryPath('--game-dir', flags.get('--game-dir'))
-      : undefined;
-    return {
-      kind: 'clear-cache',
-      verbosity,
-      addonDataDir,
-      scope: 'all',
-      gameDir,
-    };
-  }
 
   // command === 'translate'
   const gameDir = validateDirectoryPath('--game-dir', flags.get('--game-dir'));

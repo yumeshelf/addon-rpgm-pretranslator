@@ -68,6 +68,8 @@ function runCliSubprocess(
     const child = spawn(process.execPath, [BUILT_CLI, ...args], {
       env: { ...process.env, ...envOverrides },
       stdio: ['pipe', 'pipe', 'pipe'],
+      shell: false,
+      windowsHide: true,
     });
     activeChildren.push(child);
 
@@ -184,7 +186,7 @@ afterEach(async () => {
 });
 
 describe('CLI Subprocess E2E (dist/cli.mjs)', () => {
-  it('runs translate -> cached resume -> Run 2 from pristine backup -> changed:false overwrite -> Map099 drift -> restore byte-identical on MV (www/data, BOM+CRLF) and MZ (data)', async () => {
+  it('runs v2 sidecar translate -> cached resume -> Run 2 pristine input & Map099 untouched -> changed:false sidecar on MV (www/data, BOM+CRLF) and MZ (data)', async () => {
     for (const layout of ['www/data', 'data'] as const) {
       const gameDir = await makeTempDir(`rpgm-e2e-${layout.replace('/', '-')}-`);
       const addonDataDir = await makeTempDir('rpgm-e2e-data-');
@@ -238,8 +240,8 @@ describe('CLI Subprocess E2E (dist/cli.mjs)', () => {
       expect(run1Terminal.step).toContain('0 cached');
       expect(run1Terminal.step).toContain('0 fallback warnings');
 
-      // Verify BOM+CRLF preserved on MV and non-translatable fields untouched
-      const mapRaw = await fs.readFile(path.join(dataDir, 'Map001.json'));
+      // Verify BOM+CRLF preserved on MV sidecar, non-translatable fields untouched, and original dataDir unchanged
+      const mapRaw = await fs.readFile(path.join(gameDir, `${layout}.yumeshelf-lang-en`, 'Map001.json'));
       if (layout === 'www/data') {
         expect(mapRaw[0]).toBe(0xef);
         expect(mapRaw[1]).toBe(0xbb);
@@ -260,6 +262,9 @@ describe('CLI Subprocess E2E (dist/cli.mjs)', () => {
       expect(mapParsed.events[1].pages[0].list[3].parameters).toEqual([
         'console.log("untouched script");',
       ]); // 355 untouched
+      for (const [name, expectedHash] of originalHashes) {
+        expect(sha256Buffer(await fs.readFile(path.join(dataDir, name)))).toBe(expectedHash);
+      }
 
       // 2. 100%-cached resume run: monotonic progress & disjoint "0 translated, N cached"
       const resumeRun = await runCliSubprocess([
@@ -287,7 +292,7 @@ describe('CLI Subprocess E2E (dist/cli.mjs)', () => {
       expect(resumeTerminal.percent).toBe(100);
       expect(resumeTerminal.step).toMatch(/0 translated, [1-9]\d* cached/);
 
-      // 3. Post-backup drift: add unbacked-up Map099.json, run Run 2 with different targetLang
+      // 3. Map099.json in dataDir stays untouched because v2 writes exclusively to ${layout}.yumeshelf-lang-fr/
       const map099Path = path.join(dataDir, 'Map099.json');
       const map099Content = JSON.stringify({ displayName: '追加マップ', events: [null] });
       await fs.writeFile(map099Path, map099Content, 'utf8');
@@ -309,14 +314,20 @@ describe('CLI Subprocess E2E (dist/cli.mjs)', () => {
         'fr',
       ]);
       expect(run2.code).toBe(0);
-      // Run 2 received pristine Japanese from backup, NOT Run 1's "-EN1"
+      // Run 2 received pristine Japanese from dataDir, NOT Run 1's "-EN1"
       expect(seenRun2Inputs).toContain('始まりの村');
       expect(seenRun2Inputs.some((s) => s.includes('-EN1'))).toBe(false);
-      // Map099.json untouched
+      // fr sidecar contains Run 2's "-FR2" output
+      const frMapRaw = await fs.readFile(path.join(gameDir, `${layout}.yumeshelf-lang-fr`, 'Map001.json'));
+      const frMapParsed = JSON.parse(
+        (layout === 'www/data' ? frMapRaw.subarray(3) : frMapRaw).toString('utf8')
+      ) as { displayName: string };
+      expect(frMapParsed.displayName).toBe('始まりの村-FR2');
+      // Map099.json untouched in dataDir
       expect(await fs.readFile(map099Path, 'utf8')).toBe(map099Content);
       await fs.rm(map099Path);
 
-      // 4. Run 3 with existing backup + changed: false overwrites stale Run 2 output back to pristine JP
+      // 4. Run 3 (changed: false) writes separate de sidecar directory byte-identical to original dataDir
       mode = 'pristine';
       const run3 = await runCliSubprocess([
         'translate',
@@ -334,26 +345,12 @@ describe('CLI Subprocess E2E (dist/cli.mjs)', () => {
         'de',
       ]);
       expect(run3.code).toBe(0);
-      const mapAfterPristine = await fs.readFile(path.join(dataDir, 'Map001.json'));
+      const mapAfterPristine = await fs.readFile(
+        path.join(gameDir, `${layout}.yumeshelf-lang-de`, 'Map001.json')
+      );
       expect(sha256Buffer(mapAfterPristine)).toBe(originalHashes.get('Map001.json'));
-
-      // 5. Restore round-trip -> exact restoredFiles count & 100% byte-identical SHA-256
-      await fs.writeFile(path.join(dataDir, 'System.json'), '{"gameTitle":"DIRTY"}', 'utf8');
-      const restoreRes = await runCliSubprocess([
-        'restore',
-        '--game-dir',
-        gameDir,
-        '--addon-data-dir',
-        addonDataDir,
-      ]);
-      expect(restoreRes.code).toBe(0);
-      const restoreEvents = parseJsonStreamStdout(restoreRes.stdout);
-      expect(restoreEvents.at(-1)!.percent).toBe(100);
-      expect(restoreEvents.at(-1)!.step).toContain('2');
-
       for (const [name, expectedHash] of originalHashes) {
-        const restoredBuf = await fs.readFile(path.join(dataDir, name));
-        expect(sha256Buffer(restoredBuf)).toBe(expectedHash);
+        expect(sha256Buffer(await fs.readFile(path.join(dataDir, name)))).toBe(expectedHash);
       }
     }
   });
@@ -406,13 +403,11 @@ describe('CLI Subprocess E2E (dist/cli.mjs)', () => {
     expect(parseJsonStreamStdout(quietRes.stdout).at(-1)!.percent).toBe(100);
   });
 
-  it('enforces --addon-data-dir precedence over YUMESHELF_ADDON_DATA_DIR and verifies clear-cache this-game vs all', async () => {
+  it('enforces --addon-data-dir precedence over YUMESHELF_ADDON_DATA_DIR', async () => {
     const gameA = await makeTempDir('rpgm-prec-gameA-');
-    const gameB = await makeTempDir('rpgm-prec-gameB-');
     const dirA = await makeTempDir('rpgm-prec-dirA-');
     const dirB = await makeTempDir('rpgm-prec-dirB-');
     await seedFixtureGame(gameA, 'data');
-    await seedFixtureGame(gameB, 'data');
 
     const { url } = await startMockServer((_req, body, res) => {
       const items = parseOpenAiRequestItems(body);
@@ -439,77 +434,6 @@ describe('CLI Subprocess E2E (dist/cli.mjs)', () => {
     expect(resA.code).toBe(0);
     expect(await fs.readdir(dirB)).toEqual([]);
     expect((await fs.readdir(dirA)).length).toBeGreaterThan(0);
-
-    const resB = await runCliSubprocess([
-      'translate',
-      '--game-dir',
-      gameB,
-      '--addon-data-dir',
-      dirA,
-      '--provider',
-      'openai',
-      '--base-url',
-      url,
-      '--target-lang',
-      'en',
-    ]);
-    expect(resB.code).toBe(0);
-
-    // clear-cache --scope this-game clears only gameA
-    const clearOne = await runCliSubprocess([
-      'clear-cache',
-      '--game-dir',
-      gameA,
-      '--addon-data-dir',
-      dirA,
-      '--scope',
-      'this-game',
-    ]);
-    expect(clearOne.code).toBe(0);
-    expect(parseJsonStreamStdout(clearOne.stdout).at(-1)).toEqual({
-      percent: 100,
-      step: 'Cleared translation cache (this-game)',
-    });
-
-    const cacheA = new TranslationCache({
-      addonDataDir: dirA,
-      gameDir: gameA,
-      targetLang: 'en',
-      keyInput: {
-        provider: 'openai',
-        normalizedBaseUrl: url,
-        modelId: 'gpt-4o-mini',
-        promptVersion: OPENAI_PROMPT_VERSION,
-      },
-    });
-    const cacheB = new TranslationCache({
-      addonDataDir: dirA,
-      gameDir: gameB,
-      targetLang: 'en',
-      keyInput: {
-        provider: 'openai',
-        normalizedBaseUrl: url,
-        modelId: 'gpt-4o-mini',
-        promptVersion: OPENAI_PROMPT_VERSION,
-      },
-    });
-    await expect(fs.stat(cacheA.cachePath)).rejects.toThrow();
-    await expect(fs.stat(cacheB.cachePath)).resolves.toBeDefined();
-
-    // clear-cache --scope all clears remaining gameB
-    const clearAll = await runCliSubprocess([
-      'clear-cache',
-      '--addon-data-dir',
-      dirA,
-      '--scope',
-      'all',
-    ]);
-    expect(clearAll.code).toBe(0);
-    expect(parseJsonStreamStdout(clearAll.stdout).at(-1)).toEqual({
-      percent: 100,
-      step: 'Cleared translation cache (all)',
-    });
-    await expect(fs.stat(cacheB.cachePath)).rejects.toThrow();
   });
 
   it('enforces exit codes (2 pre-parse, 1 post-parse), stderr redaction, tail-safe length, and verbose stack ordering', async () => {

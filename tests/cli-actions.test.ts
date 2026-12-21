@@ -3,22 +3,15 @@ import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  runClearCacheAction,
-  runRestoreAction,
-  runTranslateAction,
-} from '../src/actions.js';
+import { runTranslateAction } from '../src/actions.js';
 import {
   CliUsageError,
   parseCliArgs,
-  type ClearCacheCommand,
-  type RestoreCommand,
   type TranslateCommand,
 } from '../src/cli-args.js';
 import { createFatalCrashHandler } from '../src/cli.js';
 import { createProgressReporter, type ProgressEvent } from '../src/progress.js';
 import type { writeFileAtomic } from '../src/storage/atomic-fs.js';
-import { ensureBackup } from '../src/storage/backup-store.js';
 import { TranslationCache } from '../src/storage/translation-cache.js';
 import {
   DEFAULT_OPENAI_BASE_URL,
@@ -196,7 +189,7 @@ describe('parseCliArgs boundary, path, verbosity & credential validation', () =>
     expect(maxCmd.concurrency).toBe(16);
   });
 
-  it('validates gameDir and addonDataDir symmetrically across commands and allows optional gameDir on clear-cache --scope all', () => {
+  it('validates gameDir and addonDataDir on translate and rejects unknown subcommands', () => {
     const rootPaths = [path.parse(process.cwd()).root, '/'];
     if (process.platform === 'win32') {
       rootPaths.push('C:\\');
@@ -218,29 +211,40 @@ describe('parseCliArgs boundary, path, verbosity & credential validation', () =>
         )
       ).toThrow(CliUsageError);
 
-      expect(() => parseCliArgs(['restore', '--game-dir', badDir], baseEnv)).toThrow(CliUsageError);
-
-      expect(() =>
-        parseCliArgs(['clear-cache', '--scope', 'this-game', '--game-dir', badDir], baseEnv)
-      ).toThrow(CliUsageError);
-
       // Explicit empty/whitespace/NUL/root --addon-data-dir must NOT fall back to env
       expect(() =>
         parseCliArgs(
-          ['restore', '--game-dir', sampleGameDir, '--addon-data-dir', badDir],
+          [
+            'translate',
+            '--game-dir',
+            sampleGameDir,
+            '--addon-data-dir',
+            badDir,
+            '--target-lang',
+            'en',
+            '--provider',
+            'google-gtx',
+          ],
           baseEnv
         )
       ).toThrow(CliUsageError);
     }
 
     // Missing both --addon-data-dir and YUMESHELF_ADDON_DATA_DIR
-    expect(() => parseCliArgs(['restore', '--game-dir', sampleGameDir], {})).toThrow(CliUsageError);
-
-    // Standalone clear-cache --scope all succeeds without --game-dir
-    const clearAll = parseCliArgs(['clear-cache', '--scope', 'all'], baseEnv) as ClearCacheCommand;
-    expect(clearAll.kind).toBe('clear-cache');
-    expect(clearAll.scope).toBe('all');
-    expect(clearAll.gameDir).toBeUndefined();
+    expect(() =>
+      parseCliArgs(
+        [
+          'translate',
+          '--game-dir',
+          sampleGameDir,
+          '--target-lang',
+          'en',
+          '--provider',
+          'google-gtx',
+        ],
+        {}
+      )
+    ).toThrow(CliUsageError);
   });
 
   it('enforces omitted-vs-explicit --model/--base-url rules, SSRF wrapping, and provider credential ingress', () => {
@@ -1256,99 +1260,7 @@ describe('runTranslateAction in-process streaming, security & teardown tests', (
   });
 });
 
-describe('runRestoreAction & runClearCacheAction in-process tests', () => {
-  it('restores mutated files byte-identically and emits percent:100 with exact restoredFiles count', async () => {
-    const gameDir = await makeTempDir('rpgm-restore-game-');
-    const addonDataDir = await makeTempDir('rpgm-restore-data-');
-    const origSystem = JSON.stringify({ gameTitle: 'Original' });
-    const origMap = JSON.stringify({ displayName: 'Village', events: [null] });
-    const dataDir = await seedMzGame(gameDir, {
-      'System.json': origSystem,
-      'Map001.json': origMap,
-    });
-
-    await ensureBackup(addonDataDir, gameDir, 'data', ['System.json', 'Map001.json']);
-    await fs.writeFile(path.join(dataDir, 'System.json'), JSON.stringify({ gameTitle: 'Mutated' }));
-
-    const progressEvents: ProgressEvent[] = [];
-    const cmd: RestoreCommand = {
-      kind: 'restore',
-      verbosity: 'normal',
-      gameDir,
-      addonDataDir,
-    };
-
-    await runRestoreAction(cmd, { progress: (ev) => progressEvents.push(ev) });
-
-    expect(await fs.readFile(path.join(dataDir, 'System.json'), 'utf8')).toBe(origSystem);
-    expect(await fs.readFile(path.join(dataDir, 'Map001.json'), 'utf8')).toBe(origMap);
-    const terminal = progressEvents.at(-1)!;
-    expect(terminal.percent).toBe(100);
-    expect(terminal.step).toContain('2');
-  });
-
-  it('clears cache for this-game and all scopes and emits terminal percent:100 updates', async () => {
-    const addonDataDir = await makeTempDir('rpgm-clear-data-');
-    const gameA = await makeTempDir('rpgm-clear-gameA-');
-    const gameB = await makeTempDir('rpgm-clear-gameB-');
-
-    const cacheA = new TranslationCache({
-      addonDataDir,
-      gameDir: gameA,
-      targetLang: 'en',
-      keyInput: { provider: 'google-gtx' },
-    });
-    cacheA.set('a', 'A');
-    await cacheA.waitForIdle();
-
-    const cacheB = new TranslationCache({
-      addonDataDir,
-      gameDir: gameB,
-      targetLang: 'en',
-      keyInput: { provider: 'google-gtx' },
-    });
-    cacheB.set('b', 'B');
-    await cacheB.waitForIdle();
-
-    // 1. scope: 'this-game' removes only gameA
-    const thisGameEvents: ProgressEvent[] = [];
-    await runClearCacheAction(
-      {
-        kind: 'clear-cache',
-        verbosity: 'normal',
-        addonDataDir,
-        scope: 'this-game',
-        gameDir: gameA,
-      },
-      { progress: (ev) => thisGameEvents.push(ev) }
-    );
-
-    await expect(fs.stat(cacheA.cachePath)).rejects.toThrow();
-    await expect(fs.stat(cacheB.cachePath)).resolves.toBeDefined();
-    expect(thisGameEvents.at(-1)).toEqual({
-      percent: 100,
-      step: 'Cleared translation cache (this-game)',
-    });
-
-    // 2. scope: 'all' removes remaining gameB cache
-    const allEvents: ProgressEvent[] = [];
-    await runClearCacheAction(
-      {
-        kind: 'clear-cache',
-        verbosity: 'normal',
-        addonDataDir,
-        scope: 'all',
-      },
-      { progress: (ev) => allEvents.push(ev) }
-    );
-
-    await expect(fs.stat(cacheB.cachePath)).rejects.toThrow();
-    expect(allEvents.at(-1)).toEqual({
-      percent: 100,
-      step: 'Cleared translation cache (all)',
-    });
-  });
-
+describe('runTranslateAction plugins.js integration', () => {
   it('threads custom MPP_ChoiceEX choiceHelpCommands through both Phase 1 and Phase 3 in runTranslateAction', async () => {
     const gameDir = await makeTempDir('rpgm-mpp-game-');
     const addonDataDir = await makeTempDir('rpgm-mpp-data-');

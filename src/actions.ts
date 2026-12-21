@@ -2,20 +2,18 @@ import type { Stats } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import type { ClearCacheCommand, RestoreCommand, TranslateCommand } from './cli-args.js';
+import type { TranslateCommand } from './cli-args.js';
 import type { ProgressCallback } from './progress.js';
 import { extractFromGameJson } from './rpgm/extractor.js';
 import { captureWireMetadata, detectLayout } from './rpgm/layout.js';
 import { patchGameJson } from './rpgm/patcher.js';
 import { loadMppChoiceHelpCommands } from './rpgm/plugins-config.js';
 import { writeFileAtomic } from './storage/atomic-fs.js';
-import { restoreBackup, type ReadFileBufferFn } from './storage/backup-store.js';
 import {
   buildSidecarDescriptor,
   stageAndPromoteSidecarDir,
 } from './storage/sidecar-store.js';
 import {
-  clearCache,
   TranslationCache,
   type TranslationCacheKeyInput,
 } from './storage/translation-cache.js';
@@ -33,6 +31,11 @@ import {
 import type { TranslationProvider } from './translate/types.js';
 import { assertContainedPath, computeGameHash, isEnoent } from './utils/path-safety.js';
 import { createSecretRedactor } from './utils/secret-redactor.js';
+
+export type ReadFileBufferFn = (
+  filePath: string,
+  options?: { readonly signal?: AbortSignal }
+) => Promise<Buffer>;
 
 export interface ActionDeps {
   readonly progress: ProgressCallback;
@@ -371,47 +374,4 @@ export async function runTranslateAction(
       `Completed with ${finalStats.warnings} fallback warning(s); original shielded text was preserved for unverified items.`
     );
   }
-}
-
-/**
- * Restores byte-identical original RPG Maker data files from the verified backup snapshot.
- */
-export async function runRestoreAction(
-  command: RestoreCommand,
-  deps: ActionDeps
-): Promise<void> {
-  deps.signal?.throwIfAborted();
-  deps.progress({ percent: 0, step: 'Restoring original RPG Maker files from backup' });
-  const result = await restoreBackup(command.addonDataDir, command.gameDir, deps.signal);
-  deps.progress({
-    percent: 100,
-    step: `Restored ${result.restoredFiles} original files (${result.layout})`,
-  });
-}
-
-/**
- * Clears cached translations for either the specified game or all games.
- */
-export async function runClearCacheAction(
-  command: ClearCacheCommand,
-  deps: ActionDeps
-): Promise<void> {
-  deps.signal?.throwIfAborted();
-  deps.progress({ percent: 0, step: `Clearing translation cache (${command.scope})` });
-  if (command.scope === 'this-game') {
-    await clearCache(command.addonDataDir, {
-      scope: 'this-game',
-      gameDir: command.gameDir,
-      signal: deps.signal,
-    });
-  } else {
-    await clearCache(command.addonDataDir, {
-      scope: 'all',
-      signal: deps.signal,
-    });
-  }
-  deps.progress({
-    percent: 100,
-    step: `Cleared translation cache (${command.scope})`,
-  });
 }
