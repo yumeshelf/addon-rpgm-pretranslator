@@ -1,4 +1,16 @@
+import { FORBIDDEN_KEYS } from '../utils/validation.js';
+import {
+  getAllowedPlugin357ArgKeys,
+  parseGameMessageAdd,
+  parsePlugin356Text,
+  type Plugin356ParserKind,
+} from './plugin-commands.js';
+import { DEFAULT_MPP_CHOICE_HELP_COMMANDS } from './plugins-config.js';
 import { shieldText, type TranslatableShieldResult } from './token-shielder.js';
+
+export interface ExtractFromGameJsonOptions {
+  readonly choiceHelpCommands?: ReadonlySet<string>;
+}
 
 export type ExtractionUnit =
   | {
@@ -22,10 +34,36 @@ export type ExtractionUnit =
     }
   | {
       readonly kind: 'event-dialogue-block';
+      readonly commandCode: 401 | 408;
       readonly listPath: readonly (string | number)[];
       readonly startIndex: number;
       readonly commandCount: number;
       readonly indent: number;
+      readonly shield: TranslatableShieldResult;
+    }
+  | {
+      readonly kind: 'event-plugin-357-arg';
+      readonly listPath: readonly (string | number)[];
+      readonly commandIndex: number;
+      readonly argKey: string;
+      readonly shield: TranslatableShieldResult;
+    }
+  | {
+      readonly kind: 'event-plugin-356-text';
+      readonly listPath: readonly (string | number)[];
+      readonly commandIndex: number;
+      readonly parserKind: Plugin356ParserKind;
+      readonly prefix: string;
+      readonly suffix: string;
+      readonly shield: TranslatableShieldResult;
+    }
+  | {
+      readonly kind: 'event-script-message-add';
+      readonly listPath: readonly (string | number)[];
+      readonly commandIndex: number;
+      readonly leadingWhitespace: string;
+      readonly quote: '"' | "'";
+      readonly trailing: string;
       readonly shield: TranslatableShieldResult;
     };
 
@@ -61,7 +99,6 @@ const SYSTEM_ARRAY_FIELDS: readonly string[] = [
 ];
 const SYSTEM_TERMS_ARRAY_FIELDS: readonly string[] = ['basic', 'commands', 'params'];
 
-const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 const MAP_FILE_RE = /^Map\d+\.json$/;
 const OPENING_QUOTE_AFTER_ESCAPES_RE =
   /^(?:\s|\\(?:[A-Za-z_]+\[[^\]]*\]|[.${}|!><^\\]|[A-Za-z]))*[「『（]/;
@@ -150,9 +187,9 @@ interface Valid401Entry {
   readonly text: string;
 }
 
-function read401Entry(cmd: unknown, index: number): Valid401Entry | null {
+function read401Entry(cmd: unknown, index: number, expectedCode: 401 | 408): Valid401Entry | null {
   if (!isPlainRecord(cmd)) return null;
-  if (cmd['code'] !== 401) return null;
+  if (cmd['code'] !== expectedCode) return null;
   const params = cmd['parameters'];
   if (!Array.isArray(params) || typeof params[0] !== 'string') return null;
   const indent = typeof cmd['indent'] === 'number' ? cmd['indent'] : 0;
@@ -178,6 +215,7 @@ function isStandaloneSpeakerTagLine(line: string): TranslatableShieldResult | nu
 function flushProseBlock(
   units: ExtractionUnit[],
   listPath: readonly (string | number)[],
+  commandCode: 401 | 408,
   startIndex: number,
   indent: number,
   lines: readonly string[]
@@ -188,6 +226,7 @@ function flushProseBlock(
   if (shield.kind === 'translatable') {
     units.push({
       kind: 'event-dialogue-block',
+      commandCode,
       listPath,
       startIndex,
       commandCount: lines.length,
@@ -199,6 +238,7 @@ function flushProseBlock(
 
 function extract401Run(
   listPath: readonly (string | number)[],
+  commandCode: 401 | 408,
   run: readonly Valid401Entry[],
   units: ExtractionUnit[]
 ): void {
@@ -208,7 +248,7 @@ function extract401Run(
 
   const flush = (): void => {
     if (accLines.length > 0) {
-      flushProseBlock(units, listPath, accStart, indent, accLines);
+      flushProseBlock(units, listPath, commandCode, accStart, indent, accLines);
       accStart = -1;
       accLines = [];
     }
@@ -229,6 +269,7 @@ function extract401Run(
       flush();
       units.push({
         kind: 'event-dialogue-block',
+        commandCode,
         listPath,
         startIndex: entry.index,
         commandCount: 1,
@@ -247,7 +288,7 @@ function extract401Run(
       startsWithOpeningQuote(nextEntry.text)
     ) {
       flush();
-      flushProseBlock(units, listPath, entry.index, indent, [entry.text]);
+      flushProseBlock(units, listPath, commandCode, entry.index, indent, [entry.text]);
       continue;
     }
 
@@ -263,7 +304,8 @@ function extract401Run(
 function extractEventList(
   listPath: readonly (string | number)[],
   list: unknown,
-  units: ExtractionUnit[]
+  units: ExtractionUnit[],
+  choiceHelpCommands: ReadonlySet<string>
 ): void {
   if (!Array.isArray(list)) return;
 
@@ -283,7 +325,7 @@ function extractEventList(
     }
 
     if (code === 401) {
-      const first = read401Entry(cmd, i);
+      const first = read401Entry(cmd, i, 401);
       if (first === null) {
         i++;
         continue;
@@ -292,7 +334,7 @@ function extractEventList(
       const run: Valid401Entry[] = [first];
       let j = i + 1;
       while (j < list.length) {
-        const next = read401Entry(list[j], j);
+        const next = read401Entry(list[j], j, 401);
         if (next === null || next.indent !== first.indent) {
           break;
         }
@@ -300,8 +342,32 @@ function extractEventList(
         j++;
       }
 
-      extract401Run(listPath, run, units);
+      extract401Run(listPath, 401, run, units);
       i = j;
+      continue;
+    }
+
+    if (code === 108) {
+      const sentinel = params[0];
+      const sentinelIndent = typeof cmd['indent'] === 'number' ? cmd['indent'] : 0;
+      if (typeof sentinel === 'string' && choiceHelpCommands.has(sentinel.trim())) {
+        const run: Valid401Entry[] = [];
+        let j = i + 1;
+        while (j < list.length) {
+          const next = read401Entry(list[j], j, 408);
+          if (next === null || next.indent !== sentinelIndent) {
+            break;
+          }
+          run.push(next);
+          j++;
+        }
+        if (run.length > 0) {
+          extract401Run(listPath, 408, run, units);
+        }
+        i = j;
+        continue;
+      }
+      i++;
       continue;
     }
 
@@ -365,6 +431,63 @@ function extractEventList(
           });
         }
       }
+    } else if (code === 357) {
+      const argKeys = getAllowedPlugin357ArgKeys(params);
+      if (argKeys.length > 0 && isPlainRecord(params[3])) {
+        const argsObj = params[3];
+        for (const argKey of argKeys) {
+          const val = argsObj[argKey];
+          if (typeof val !== 'string') continue;
+          const shield = shieldText(val, 'dialogue');
+          if (shield.kind === 'translatable') {
+            units.push({
+              kind: 'event-plugin-357-arg',
+              listPath,
+              commandIndex: i,
+              argKey,
+              shield,
+            });
+          }
+        }
+      }
+    } else if (code === 356) {
+      const rawCmd = params[0];
+      if (typeof rawCmd === 'string') {
+        const parsed = parsePlugin356Text(rawCmd);
+        if (parsed !== null) {
+          const shield = shieldText(parsed.text, 'dialogue');
+          if (shield.kind === 'translatable') {
+            units.push({
+              kind: 'event-plugin-356-text',
+              listPath,
+              commandIndex: i,
+              parserKind: parsed.parserKind,
+              prefix: parsed.prefix,
+              suffix: parsed.suffix,
+              shield,
+            });
+          }
+        }
+      }
+    } else if (code === 355 || code === 655) {
+      const line = params[0];
+      if (typeof line === 'string') {
+        const parsed = parseGameMessageAdd(line);
+        if (parsed !== null) {
+          const shield = shieldText(parsed.text, 'dialogue');
+          if (shield.kind === 'translatable') {
+            units.push({
+              kind: 'event-script-message-add',
+              listPath,
+              commandIndex: i,
+              leadingWhitespace: parsed.leadingWhitespace,
+              quote: parsed.quote,
+              trailing: parsed.trailing,
+              shield,
+            });
+          }
+        }
+      }
     }
 
     i++;
@@ -375,8 +498,13 @@ function extractEventList(
  * Extracts all strictly whitelisted, translatable text units from a parsed
  * RPG Maker MV/MZ JSON file, filtering out non-translatable `{ kind: 'skip' }` entries.
  */
-export function extractFromGameJson(fileName: string, parsedJson: unknown): ExtractionUnit[] {
+export function extractFromGameJson(
+  fileName: string,
+  parsedJson: unknown,
+  options?: ExtractFromGameJsonOptions
+): ExtractionUnit[] {
   const units: ExtractionUnit[] = [];
+  const choiceHelpCommands = options?.choiceHelpCommands ?? DEFAULT_MPP_CHOICE_HELP_COMMANDS;
 
   if (fileName === 'System.json') {
     extractSystemJson(parsedJson, units);
@@ -393,7 +521,7 @@ export function extractFromGameJson(fileName: string, parsedJson: unknown): Extr
     for (let i = 0; i < parsedJson.length; i++) {
       const entry = parsedJson[i];
       if (!isPlainRecord(entry)) continue;
-      extractEventList([i, 'list'], entry['list'], units);
+      extractEventList([i, 'list'], entry['list'], units, choiceHelpCommands);
     }
     return units;
   }
@@ -408,7 +536,7 @@ export function extractFromGameJson(fileName: string, parsedJson: unknown): Extr
       for (let p = 0; p < pages.length; p++) {
         const page = pages[p];
         if (!isPlainRecord(page)) continue;
-        extractEventList([i, 'pages', p, 'list'], page['list'], units);
+        extractEventList([i, 'pages', p, 'list'], page['list'], units, choiceHelpCommands);
       }
     }
     return units;
@@ -427,7 +555,12 @@ export function extractFromGameJson(fileName: string, parsedJson: unknown): Extr
       for (let pi = 0; pi < pages.length; pi++) {
         const page = pages[pi];
         if (!isPlainRecord(page)) continue;
-        extractEventList(['events', ei, 'pages', pi, 'list'], page['list'], units);
+        extractEventList(
+          ['events', ei, 'pages', pi, 'list'],
+          page['list'],
+          units,
+          choiceHelpCommands
+        );
       }
     }
     return units;

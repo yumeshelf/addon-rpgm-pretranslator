@@ -7,6 +7,7 @@ import type { ProgressCallback } from './progress.js';
 import { extractFromGameJson } from './rpgm/extractor.js';
 import { captureWireMetadata, detectLayout } from './rpgm/layout.js';
 import { patchGameJson } from './rpgm/patcher.js';
+import { loadMppChoiceHelpCommands } from './rpgm/plugins-config.js';
 import { writeFileAtomic } from './storage/atomic-fs.js';
 import { restoreBackup, type ReadFileBufferFn } from './storage/backup-store.js';
 import {
@@ -178,6 +179,10 @@ export async function runTranslateAction(
 
   const safeGameDataDir = detected.dataDir;
   const sourceFiles = detected.files;
+  const choiceHelpCommands = await loadMppChoiceHelpCommands(command.gameDir, detected.layout, {
+    lstatFn: deps.lstatFn,
+    warnFn: emitWarning,
+  });
 
   // Phase 1: Streaming read & extract from pristine game data directory (O(maxSingleFileBytes))
   const pipelineItems: PipelineTranslationItem[] = [];
@@ -192,7 +197,7 @@ export async function runTranslateAction(
     const raw = await readFileFn(candidateSrcPath, { signal: deps.signal });
     const hasBom = raw.length >= 3 && raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf;
     const parsed = parseSnapshotJson(relPath, raw, hasBom);
-    const units = extractFromGameJson(relPath, parsed);
+    const units = extractFromGameJson(relPath, parsed, { choiceHelpCommands });
 
     for (const unit of units) {
       const isChoice = unit.kind === 'event-choice';
@@ -314,7 +319,7 @@ export async function runTranslateAction(
 
           const wire = captureWireMetadata(raw);
           const parsed = parseSnapshotJson(relPath, raw, wire.hasBom);
-          const units = extractFromGameJson(relPath, parsed);
+          const units = extractFromGameJson(relPath, parsed, { choiceHelpCommands });
           const patched = patchGameJson(
             parsed,
             units,
