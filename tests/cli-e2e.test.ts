@@ -355,6 +355,195 @@ describe('CLI Subprocess E2E (dist/cli.mjs)', () => {
     }
   });
 
+  it('covers MV (www/data), MZ (data), and nested (bin/www/data) layouts with Ticket 01.5 extraction, --source-lang, descriptors, and cached resume', async () => {
+    for (const layout of ['www/data', 'data', 'bin/www/data'] as const) {
+      const gameDir = await makeTempDir(`rpgm-e2e-v2-${layout.replaceAll('/', '-')}-`);
+      const addonDataDir = await makeTempDir('rpgm-e2e-v2-data-');
+      const contentRoot = layout === 'data' ? gameDir : path.join(gameDir, ...layout.split('/').slice(0, -1));
+      const dataDir = path.join(gameDir, ...layout.split('/'));
+      const jsDir = path.join(contentRoot, 'js');
+      await fs.mkdir(dataDir, { recursive: true });
+      await fs.mkdir(jsDir, { recursive: true });
+
+      const pluginsJsContent = `var $plugins = [\n${JSON.stringify({
+        name: 'MPP_ChoiceEX',
+        status: true,
+        description: 'Choice EX',
+        parameters: { 'Event Comment': 'ChoiceHelp' },
+      })}\n];\n`;
+      const pluginsJsPath = path.join(jsDir, 'plugins.js');
+      await fs.writeFile(pluginsJsPath, pluginsJsContent, 'utf8');
+      const pluginsJsHash = sha256Buffer(Buffer.from(pluginsJsContent, 'utf8'));
+
+      const systemObj = { gameTitle: 'サンプルゲーム', currencyUnit: 'G' };
+      const mapObj = {
+        displayName: '試験の街',
+        events: [
+          null,
+          {
+            id: 1,
+            pages: [
+              {
+                list: [
+                  { code: 401, indent: 0, parameters: ['ようこそ'] },
+                  { code: 108, indent: 0, parameters: ['ChoiceHelp'] },
+                  { code: 408, indent: 0, parameters: ['選択肢の説明'] },
+                  { code: 357, indent: 0, parameters: ['DTextPicture', 'dText', 'Display', { text: 'ピクチャ表示' }] },
+                  { code: 357, indent: 0, parameters: ['UnlistedPlugin', 'secret', 'Hidden', { text: '触らない357' }] },
+                  { code: 356, indent: 0, parameters: ['D_TEXT ポップアップ 24'] },
+                  { code: 356, indent: 0, parameters: ['CommonPopup add text:通知メッセージ count:60'] },
+                  { code: 356, indent: 0, parameters: ['UNLISTED_CMD そのまま356'] },
+                  { code: 355, indent: 0, parameters: ['$gameMessage.add("スクリプト台詞");'] },
+                  { code: 655, indent: 0, parameters: ["$gameMessage.add('継続台詞');"] },
+                  { code: 655, indent: 0, parameters: ['$gameMessage.add(actorName + "は動かない");'] },
+                ],
+              },
+            ],
+          },
+        ],
+      };
+
+      const systemBuf = Buffer.from(JSON.stringify(systemObj, null, 2), 'utf8');
+      const mapBuf = Buffer.from(JSON.stringify(mapObj, null, 2), 'utf8');
+      await fs.writeFile(path.join(dataDir, 'System.json'), systemBuf);
+      await fs.writeFile(path.join(dataDir, 'Map001.json'), mapBuf);
+      const originalHashes = new Map<string, string>([
+        ['System.json', sha256Buffer(systemBuf)],
+        ['Map001.json', sha256Buffer(mapBuf)],
+      ]);
+
+      let activeSuffix = '-EN';
+      const { url } = await startMockServer((_req, body, res) => {
+        const items = parseOpenAiRequestItems(body);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(buildOpenAiResponse(items.map((it) => ({ id: it.id, text: `${it.text}${activeSuffix}` }))));
+      });
+
+      // Translate to en with explicit --source-lang ja
+      const enRes = await runCliSubprocess([
+        'translate',
+        '--game-dir',
+        gameDir,
+        '--addon-data-dir',
+        addonDataDir,
+        '--provider',
+        'openai',
+        '--base-url',
+        url,
+        '--model',
+        'model-v2',
+        '--source-lang',
+        'ja',
+        '--target-lang',
+        'en',
+        '--concurrency',
+        '1',
+      ]);
+      expect(enRes.code).toBe(0);
+      expect(parseJsonStreamStdout(enRes.stdout).at(-1)!.percent).toBe(100);
+
+      // Cached resume with same --source-lang ja
+      const enResume = await runCliSubprocess([
+        'translate',
+        '--game-dir',
+        gameDir,
+        '--addon-data-dir',
+        addonDataDir,
+        '--provider',
+        'openai',
+        '--base-url',
+        url,
+        '--model',
+        'model-v2',
+        '--source-lang',
+        'ja',
+        '--target-lang',
+        'en',
+        '--concurrency',
+        '1',
+      ]);
+      expect(enResume.code).toBe(0);
+      const resumeEvents = parseJsonStreamStdout(enResume.stdout);
+      for (let i = 1; i < resumeEvents.length; i++) {
+        expect(resumeEvents[i].percent).toBeGreaterThanOrEqual(resumeEvents[i - 1].percent);
+      }
+      expect(resumeEvents.at(-1)!.step).toMatch(/0 translated, [1-9]\d* cached/);
+
+      // Translate to vi without --source-lang (defaults to auto)
+      activeSuffix = '-VI';
+      const viRes = await runCliSubprocess([
+        'translate',
+        '--game-dir',
+        gameDir,
+        '--addon-data-dir',
+        addonDataDir,
+        '--provider',
+        'openai',
+        '--base-url',
+        url,
+        '--model',
+        'model-v2',
+        '--target-lang',
+        'vi',
+        '--concurrency',
+        '1',
+      ]);
+      expect(viRes.code).toBe(0);
+      expect(parseJsonStreamStdout(viRes.stdout).at(-1)!.percent).toBe(100);
+
+      for (const [lang, suffix, expectedSourceLang] of [
+        ['en', '-EN', 'ja'],
+        ['vi', '-VI', 'auto'],
+      ] as const) {
+        const sidecarDir = path.join(gameDir, `${layout}.yumeshelf-lang-${lang}`);
+        const descriptor = JSON.parse(
+          await fs.readFile(path.join(sidecarDir, '.yumeshelf-item.json'), 'utf8')
+        ) as {
+          label: string;
+          swapTarget: string;
+          metadata: Record<string, string>;
+        };
+        expect(descriptor.swapTarget).toBe(layout);
+        expect(descriptor.label.length).toBeGreaterThan(0);
+        expect(descriptor.metadata.targetLang).toBe(lang);
+        expect(descriptor.metadata.sourceLang).toBe(expectedSourceLang);
+        expect(descriptor.metadata.provider).toBe('openai');
+        expect(descriptor.metadata.model).toBe('model-v2');
+        expect(descriptor.metadata.createdAt).toBeTruthy();
+
+        const translatedMap = JSON.parse(
+          await fs.readFile(path.join(sidecarDir, 'Map001.json'), 'utf8')
+        ) as {
+          displayName: string;
+          events: [null, { pages: [{ list: { code: number; parameters: unknown[] }[] }] }];
+        };
+        const list = translatedMap.events[1].pages[0].list;
+        expect(translatedMap.displayName).toBe(`試験の街${suffix}`);
+        expect(list[0]).toMatchObject({ code: 401, parameters: [`ようこそ${suffix}`] });
+        // MPP_ChoiceEX 108 sentinel preserved, 408 translated with code 408 preserved
+        expect(list[1]).toMatchObject({ code: 108, parameters: ['ChoiceHelp'] });
+        expect(list[2]).toMatchObject({ code: 408, parameters: [`選択肢の説明${suffix}`] });
+        // Allowlisted MZ 357 translated, unlisted MZ 357 untouched
+        expect(list[3].parameters[3]).toEqual({ text: `ピクチャ表示${suffix}` });
+        expect(list[4].parameters[3]).toEqual({ text: '触らない357' });
+        // Allowlisted MV 356 translated, unlisted MV 356 untouched
+        expect(list[5].parameters).toEqual([`D_TEXT ポップアップ${suffix} 24`]);
+        expect(list[6].parameters).toEqual([`CommonPopup add text:通知メッセージ${suffix} count:60`]);
+        expect(list[7].parameters).toEqual(['UNLISTED_CMD そのまま356']);
+        // Pure-literal $gameMessage.add translated, non-literal untouched
+        expect(list[8].parameters).toEqual([`$gameMessage.add("スクリプト台詞${suffix}");`]);
+        expect(list[9].parameters).toEqual([`$gameMessage.add('継続台詞${suffix}');`]);
+        expect(list[10].parameters).toEqual(['$gameMessage.add(actorName + "は動かない");']);
+      }
+
+      // Original data dir files and js/plugins.js must remain byte-identical
+      for (const [name, expectedHash] of originalHashes) {
+        expect(sha256Buffer(await fs.readFile(path.join(dataDir, name)))).toBe(expectedHash);
+      }
+      expect(sha256Buffer(await fs.readFile(pluginsJsPath))).toBe(pluginsJsHash);
+    }
+  });
+
   it('emits bounded stderr warning when warnings > 0 and suppresses it under --quiet while keeping stdout percent:100', async () => {
     const gameDir = await makeTempDir('rpgm-warn-game-');
     const addonDataDir = await makeTempDir('rpgm-warn-data-');
