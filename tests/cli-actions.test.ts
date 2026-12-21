@@ -1348,4 +1348,139 @@ describe('runRestoreAction & runClearCacheAction in-process tests', () => {
       step: 'Cleared translation cache (all)',
     });
   });
+
+  it('threads custom MPP_ChoiceEX choiceHelpCommands through both Phase 1 and Phase 3 in runTranslateAction', async () => {
+    const gameDir = await makeTempDir('rpgm-mpp-game-');
+    const addonDataDir = await makeTempDir('rpgm-mpp-data-');
+
+    const jsDir = path.join(gameDir, 'js');
+    await fs.mkdir(jsDir, { recursive: true });
+    await fs.writeFile(
+      path.join(jsDir, 'plugins.js'),
+      'var $plugins = [{"name":"MPP_ChoiceEX","status":true,"parameters":{"Event Comment":"{\\"ChoiceHelp\\":\\"CustomHelp\\"}"}}];',
+      'utf8'
+    );
+
+    const map001 = {
+      displayName: '',
+      events: [
+        null,
+        {
+          id: 1,
+          pages: [
+            {
+              list: [
+                { code: 108, indent: 0, parameters: ['CustomHelp'] },
+                { code: 408, indent: 0, parameters: ['選択肢の説明'] },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    await seedMzGame(gameDir, {
+      'System.json': JSON.stringify({ gameTitle: 'Game' }),
+      'Map001.json': JSON.stringify(map001),
+    });
+
+    const seenTexts: string[] = [];
+    const { url } = await startMockServer((_req, body, res) => {
+      const items = parseOpenAiRequestItems(body);
+      for (const item of items) seenTexts.push(item.text);
+      const translated = items.map((item) => ({
+        id: item.id,
+        text: item.text === '選択肢の説明' ? 'Choice description' : item.text,
+      }));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(buildOpenAiResponse(translated));
+    });
+
+    const cmd: TranslateCommand = {
+      kind: 'translate',
+      gameDir,
+      addonDataDir,
+      targetLang: 'en',
+      concurrency: 1,
+      maxLineWidth: 52,
+      verbosity: 'normal',
+      providerConfig: {
+        provider: 'openai',
+        baseUrl: url,
+        model: DEFAULT_OPENAI_MODEL,
+        apiKey: 'sk-test-mpp',
+      },
+    };
+
+    await runTranslateAction(cmd, { progress: () => {} });
+
+    expect(seenTexts).toContain('選択肢の説明');
+
+    const sidecarMapPath = path.join(gameDir, 'data.yumeshelf-lang-en', 'Map001.json');
+    const patchedMap = JSON.parse(await fs.readFile(sidecarMapPath, 'utf8')) as typeof map001;
+    expect(patchedMap.events[1]!.pages[0].list).toEqual([
+      { code: 108, indent: 0, parameters: ['CustomHelp'] },
+      { code: 408, indent: 0, parameters: ['Choice description'] },
+    ]);
+  });
+
+  it('emits redacted plugins.js warning in normal verbosity and suppresses it in quiet verbosity', async () => {
+    const gameDir = await makeTempDir('rpgm-mpp-warn-game-');
+    const addonDataDir = await makeTempDir('rpgm-mpp-warn-data-');
+    const jsDir = path.join(gameDir, 'js');
+    await fs.mkdir(jsDir, { recursive: true });
+    await fs.writeFile(path.join(jsDir, 'plugins.js'), 'var $plugins = [broken];', 'utf8');
+
+    await seedMzGame(gameDir, {
+      'System.json': JSON.stringify({ gameTitle: 'Game' }),
+    });
+
+    const { url } = await startMockServer((_req, body, res) => {
+      const items = parseOpenAiRequestItems(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(buildOpenAiResponse(items));
+    });
+
+    const normalWarnings: string[] = [];
+    await runTranslateAction(
+      {
+        kind: 'translate',
+        gameDir,
+        addonDataDir,
+        targetLang: 'en',
+        concurrency: 1,
+        maxLineWidth: 52,
+        verbosity: 'normal',
+        providerConfig: {
+          provider: 'openai',
+          baseUrl: url,
+          model: DEFAULT_OPENAI_MODEL,
+          apiKey: 'sk-test-warn',
+        },
+      },
+      { progress: () => {}, warnFn: (msg) => normalWarnings.push(msg) }
+    );
+    expect(normalWarnings.some((w) => w.includes('plugins.js') && w.includes('JSON parse error'))).toBe(true);
+
+    const quietWarnings: string[] = [];
+    await runTranslateAction(
+      {
+        kind: 'translate',
+        gameDir,
+        addonDataDir,
+        targetLang: 'en',
+        concurrency: 1,
+        maxLineWidth: 52,
+        verbosity: 'quiet',
+        providerConfig: {
+          provider: 'openai',
+          baseUrl: url,
+          model: DEFAULT_OPENAI_MODEL,
+          apiKey: 'sk-test-warn',
+        },
+      },
+      { progress: () => {}, warnFn: (msg) => quietWarnings.push(msg) }
+    );
+    expect(quietWarnings).toHaveLength(0);
+  });
 });
