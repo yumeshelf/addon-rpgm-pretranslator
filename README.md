@@ -1,20 +1,20 @@
 # RPG Maker MV/MZ Pre-Translator (`rpgm-pretranslator`)
 
-Standalone YumeShelf capability-based (`runtime: 'node'`, `minAppVersion: '3.2.0'`) add-on for batch pre-translating RPG Maker MV/MZ games (`data`, `www/data`, `bin/data`, and `bin/www/data`) into non-destructive sidecar language packs.
+YumeShelf add-on (requires v3.2.0+) for batch pre-translating RPG Maker MV/MZ games into separate language packs without modifying original game files.
 
 ## Features
 
-- **Non-Destructive Sidecar Output & Directory Swap:** Writes translated files into `<layout>.yumeshelf-lang-<safeTargetLang>/` alongside a `.yumeshelf-item.json` descriptor without modifying the original game directory. YumeShelf handles activating, switching, and reverting language packs in `O(1)` time via `directorySwap`, and manages pack/cache deletion through the **Items** tab.
-- **Nested Layout Support:** Detects `www/data`, `data`, `bin/www/data`, and `bin/data` (preserving probe precedence).
-- **Strict-Whitelist Extraction & Token Shielding:** Translates human-visible database, map, and event text fields (including `MPP_ChoiceEX` choice help `code 408` lines, allowlisted display-text plugin commands `357`/`356`, and pure single-literal `$gameMessage.add(...)` calls in `355`/`655`) while shielding RPGM escape codes (`\C[*]`, `\N[*]`, `\V[*]`, `%1`), speaker wrappers (`\n<Name>`), and conditional choice plugin syntax (`if(...)`, `en(...)`, `<<...>>`, `<tag:...>`). Unlisted plugin commands, `code 122`, `402` branches, and `note` fields are never modified.
-- **Optional `--source-lang` & Resume-Safe Cache:** Stores verified translations under `<addonDataDir>/cache/<gameHash>/` with atomic writes, collision-free per-source-language cache keys, and graceful flush on `SIGINT`/`SIGTERM`.
+- **Separate Language Packs:** Writes translated files into a sibling language directory without modifying the original game data. Multiple languages can coexist, switching or reverting is instant, and packs/caches can be deleted from the **Items** tab.
+- **Layout Support:** Detects standard and nested MV/MZ data folders (`www/data`, `data`, `bin/www/data`, `bin/data`).
+- **Safe Text Extraction:** Translates dialogue, choices, UI, and common display-text plugin commands while shielding RPG Maker escape codes (`\C[*]`, `\N[*]`, `\V[*]`, `%1`) and speaker wrappers (`\n<Name>`). Game logic, unlisted plugin commands, and `note` tags are left untouched.
+- **Optional Source Language & Resumable Cache:** Supports an optional `--source-lang` flag (auto-detect when omitted) and saves verified translations under `<addonDataDir>/cache/<gameHash>/` with atomic writes and graceful flush on `SIGINT`/`SIGTERM`.
 - **Multi-Provider Support:** OpenAI-compatible (cloud LLMs and local loopback Ollama/LM Studio), Google GTX (free, no key required), and DeepL (Free `:fx` and Pro).
 
 ## Actions
 
-1. **`translate`**: Detects the RPG Maker layout, reads pristine source JSON files, translates deduplicated text batches (with optional `--source-lang`), patches JSON files while preserving UTF-8 BOM, CRLF/LF line endings, and indentation, stages output in `<layout>.tmp-yumeshelf-<rand>`, atomically promotes it to `<layout>.yumeshelf-lang-<safeTargetLang>/`, and emits `json-stream` progress updates.
+1. **`translate`**: Reads the original RPG Maker JSON files, translates deduplicated text batches (with optional `--source-lang`), patches JSON while preserving UTF-8 BOM, line endings, and indentation, and promotes the finished language pack atomically.
 
-Activation, switching between generated language packs, reverting to original game files, and deleting translation packs or cache files are handled directly by YumeShelf via `directorySwap`, `pinnedActions: ["actions_tab"]`, and the **Items** tab.
+Activating, switching, reverting, and deleting language packs or cache files are handled in YumeShelf's **Add-ons** and **Items** tabs.
 
 ## Provider Configuration
 
@@ -35,7 +35,7 @@ Version 2 refuses to run `translate` if a legacy v1 backup directory exists at `
 
 ### Orphaned v1 OpenAI Cache Files
 
-Version 2 bumps `OPENAI_PROMPT_VERSION` from `v1` to `v2`. Existing v1 OpenAI cache files remain orphaned under `<addonDataDir>/cache/<gameHash>/` and will not be reused by v2. Clear the translation cache from YumeShelf's **Items** tab to reclaim disk space.
+v2 changes the OpenAI prompt format, so v1 OpenAI cache files are not reused. Clear the translation cache in YumeShelf's **Items** tab to reclaim disk space.
 
 ### Manual Crash-Recovery Cleanup (`SIGKILL` / Power Loss)
 
