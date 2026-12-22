@@ -52,6 +52,13 @@
       "type": "select",
       "label": "Active Translation",
       "required": false
+    },
+    {
+      "key": "baseInstructions",
+      "type": "string",
+      "label": "Base Instructions (LLM)",
+      "description": "Optional default translation instructions injected before per-run Instructions when using Ollama or OpenAI-Compatible API (e.g. glossary, tone, honorifics).",
+      "required": false
     }
   ],
   "engineCompatibility": [
@@ -66,7 +73,7 @@
       "runtime": "node",
       "entryPoint": "dist/cli.mjs",
       "downloadUrl": "https://github.com/yumeshelf/addon-rpgm-pretranslator/releases/download/v2.1.0/rpgm-pretranslator-v2.1.0.zip",
-      "sha256": "7e0f3d6573b7eb85d7883eae94d9cb41e7dc6aa8c35dad861e938d1378aa94f8"
+      "sha256": "0bf171abac1abc6752bd48d221dce9e8ec442cab34f6195236d4b94413ea8b25"
     }
   ],
   "credentialsSchema": [
@@ -115,6 +122,10 @@
         "{{ollamaModel}}",
         "--base-url",
         "{{deeplBaseUrl}}",
+        "--base-instructions",
+        "{{baseInstructions}}",
+        "--instructions",
+        "{{instructions}}",
         "--max-line-width",
         "{{maxLineWidth}}",
         "--concurrency",
@@ -209,6 +220,17 @@
           "visibleWhen": {
             "field": "provider",
             "equals": "deepl"
+          }
+        },
+        {
+          "key": "instructions",
+          "type": "string",
+          "label": "Instructions (Optional)",
+          "description": "Optional per-game translation instructions for Ollama or OpenAI-Compatible API (appended after Base Instructions from Settings).",
+          "required": false,
+          "visibleWhen": {
+            "field": "provider",
+            "oneOf": ["ollama", "openai"]
           }
         },
         {

@@ -8,7 +8,7 @@ import { extractFromGameJson } from './rpgm/extractor.js';
 import { captureWireMetadata, detectLayout } from './rpgm/layout.js';
 import { patchGameJson } from './rpgm/patcher.js';
 import { loadMppChoiceHelpCommands } from './rpgm/plugins-config.js';
-import { writeFileAtomic } from './storage/atomic-fs.js';
+import { sha256Hex, writeFileAtomic } from './storage/atomic-fs.js';
 import {
   BERGAMOT_MODEL_MANIFEST,
   computeBergamotModelDigest,
@@ -98,15 +98,19 @@ async function createProviderAndCacheKey(
         baseUrl: cfg.baseUrl,
         model: cfg.model,
         apiKey: cfg.apiKey,
+        instructions: cfg.instructions,
         redact,
       });
+      const promptVersion = cfg.instructions
+        ? `${OPENAI_PROMPT_VERSION}:${sha256Hex(cfg.instructions).slice(0, 12)}`
+        : OPENAI_PROMPT_VERSION;
       return {
         provider,
         keyInput: {
           provider: 'openai',
           normalizedBaseUrl: cfg.baseUrl,
           modelId: cfg.model,
-          promptVersion: OPENAI_PROMPT_VERSION,
+          promptVersion,
         },
       };
     }
@@ -114,15 +118,19 @@ async function createProviderAndCacheKey(
       const provider = new OllamaProvider({
         baseUrl: cfg.baseUrl,
         model: cfg.model,
+        instructions: cfg.instructions,
         redact,
       });
+      const promptVersion = cfg.instructions
+        ? `${OPENAI_PROMPT_VERSION}:${sha256Hex(cfg.instructions).slice(0, 12)}`
+        : OPENAI_PROMPT_VERSION;
       return {
         provider,
         keyInput: {
           provider: 'ollama',
           normalizedBaseUrl: cfg.baseUrl,
           modelId: cfg.model,
-          promptVersion: OPENAI_PROMPT_VERSION,
+          promptVersion,
         },
       };
     }

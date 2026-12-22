@@ -52,6 +52,13 @@
       "type": "select",
       "label": "Active Translation",
       "required": false
+    },
+    {
+      "key": "baseInstructions",
+      "type": "string",
+      "label": "Base Instructions (LLM)",
+      "description": "Optional default translation instructions injected before per-run Instructions when using Ollama or OpenAI-Compatible API (e.g. glossary, tone, honorifics).",
+      "required": false
     }
   ],
   "engineCompatibility": [
@@ -113,6 +120,10 @@
         "{{ollamaModel}}",
         "--base-url",
         "{{deeplBaseUrl}}",
+        "--base-instructions",
+        "{{baseInstructions}}",
+        "--instructions",
+        "{{instructions}}",
         "--max-line-width",
         "{{maxLineWidth}}",
         "--concurrency",
@@ -207,6 +218,17 @@
           "visibleWhen": {
             "field": "provider",
             "equals": "deepl"
+          }
+        },
+        {
+          "key": "instructions",
+          "type": "string",
+          "label": "Instructions (Optional)",
+          "description": "Optional per-game translation instructions for Ollama or OpenAI-Compatible API (appended after Base Instructions from Settings).",
+          "required": false,
+          "visibleWhen": {
+            "field": "provider",
+            "oneOf": ["ollama", "openai"]
           }
         },
         {

@@ -28,11 +28,13 @@ export type TranslateProviderConfig =
       readonly baseUrl: string;
       readonly model: string;
       readonly apiKey?: string;
+      readonly instructions?: string;
     }
   | {
       readonly provider: 'ollama';
       readonly baseUrl: string;
       readonly model: string;
+      readonly instructions?: string;
     }
   | { readonly provider: 'bergamot' }
   | { readonly provider: 'google-gtx' }
@@ -98,6 +100,8 @@ const VALUE_FLAGS: ReadonlySet<string> = new Set([
   '--provider',
   '--base-url',
   '--model',
+  '--base-instructions',
+  '--instructions',
   '--max-line-width',
   '--concurrency',
 ]);
@@ -236,6 +240,16 @@ function validateProviderUrlOrUsageError(
   }
 }
 
+export function composeInstructions(
+  baseInstructions?: string,
+  runInstructions?: string
+): string | undefined {
+  const parts = [baseInstructions?.trim(), runInstructions?.trim()].filter(
+    (part): part is string => Boolean(part && part.length > 0)
+  );
+  return parts.length > 0 ? parts.join('\n\n') : undefined;
+}
+
 function resolveProviderConfig(
   flags: ReadonlyMap<string, string>,
   env: NodeJS.ProcessEnv
@@ -291,10 +305,16 @@ function resolveProviderConfig(
       baseUrl = validateProviderUrlOrUsageError('ollama', trimmedBaseUrl);
     }
 
+    const instructions = composeInstructions(
+      flags.get('--base-instructions'),
+      flags.get('--instructions')
+    );
+
     return {
       provider: 'ollama',
       baseUrl,
       model: modelCheck.value,
+      ...(instructions !== undefined ? { instructions } : {}),
     };
   }
 
@@ -329,11 +349,17 @@ function resolveProviderConfig(
       );
     }
 
+    const instructions = composeInstructions(
+      flags.get('--base-instructions'),
+      flags.get('--instructions')
+    );
+
     return {
       provider: 'openai',
       baseUrl,
       model,
       apiKey: trimmedKey && trimmedKey.length > 0 ? trimmedKey : undefined,
+      ...(instructions !== undefined ? { instructions } : {}),
     };
   }
 
