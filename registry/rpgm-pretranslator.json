@@ -66,7 +66,7 @@
       "runtime": "node",
       "entryPoint": "dist/cli.mjs",
       "downloadUrl": "https://github.com/yumeshelf/addon-rpgm-pretranslator/releases/download/v2.1.0/rpgm-pretranslator-v2.1.0.zip",
-      "sha256": "520001de8be579c82ab6f5ac51f3eecdbfdf5d595cc6267a177c3fde3ba725ed"
+      "sha256": "7e0f3d6573b7eb85d7883eae94d9cb41e7dc6aa8c35dad861e938d1378aa94f8"
     }
   ],
   "credentialsSchema": [
@@ -127,9 +127,10 @@
           "key": "provider",
           "type": "select",
           "label": "Translation Provider",
-          "options": ["google-gtx", "ollama", "bergamot", "openai", "deepl"],
+          "options": ["google-gtx", "google-v2", "ollama", "bergamot", "openai", "deepl"],
           "optionLabels": {
             "google-gtx": "Google Translate (Free)",
+            "google-v2": "Google Translate V2 (Free, batchexecute)",
             "ollama": "Ollama (Local LLM)",
             "bergamot": "Bergamot (Offline NMT)",
             "openai": "OpenAI-Compatible API",

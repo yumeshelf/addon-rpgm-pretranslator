@@ -36,6 +36,7 @@ export type TranslateProviderConfig =
     }
   | { readonly provider: 'bergamot' }
   | { readonly provider: 'google-gtx' }
+  | { readonly provider: 'google-v2' }
   | { readonly provider: 'deepl'; readonly baseUrl?: string; readonly apiKey: string };
 
 /**
@@ -52,6 +53,7 @@ export function collectProviderSecrets(config: TranslateProviderConfig): string[
         ? [config.apiKey]
         : [];
     case 'google-gtx':
+    case 'google-v2':
     case 'ollama':
     case 'bergamot':
       return [];
@@ -244,16 +246,21 @@ function resolveProviderConfig(
     rawProvider !== 'ollama' &&
     rawProvider !== 'bergamot' &&
     rawProvider !== 'google-gtx' &&
+    rawProvider !== 'google-v2' &&
     rawProvider !== 'deepl'
   ) {
     throw new CliUsageError(
-      `--provider must be one of "openai", "ollama", "bergamot", "google-gtx", or "deepl" (got ${rawProvider === undefined ? 'missing' : `"${rawProvider}"`})`
+      `--provider must be one of "openai", "ollama", "bergamot", "google-gtx", "google-v2", or "deepl" (got ${rawProvider === undefined ? 'missing' : `"${rawProvider}"`})`
     );
   }
   const provider: ProviderId = rawProvider;
 
   if (provider === 'google-gtx') {
     return { provider: 'google-gtx' };
+  }
+
+  if (provider === 'google-v2') {
+    return { provider: 'google-v2' };
   }
 
   if (provider === 'bergamot') {

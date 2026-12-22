@@ -1,4 +1,4 @@
-export type ProviderId = 'openai' | 'ollama' | 'google-gtx' | 'deepl' | 'bergamot';
+export type ProviderId = 'openai' | 'ollama' | 'google-gtx' | 'google-v2' | 'deepl' | 'bergamot';
 
 export type ProviderBatchResult =
   | { readonly status: 'ok'; readonly translations: readonly string[] }

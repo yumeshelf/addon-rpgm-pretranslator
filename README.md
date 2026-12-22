@@ -36,24 +36,28 @@ Pick the largest model that fits comfortably in your GPU's VRAM.
 
 | VRAM | R18 Tolerant | Model Identifier (`ollama pull <model>`) |
 | :--- | :--- | :--- |
-| 4 GB | No | `maternion/hy-mt2:1.8b` |
-| 4 GB | No | `hf.co/pfnet/plamo-3-translate-0.8b-GGUF` |
-| 8 GB | Yes | `eriktonon/qwen3.8-uncensored:9b` |
-| 8 GB | No | `gemma4:e2b` |
-| 8 GB | No | `maternion/hy-mt2:7b` |
-| 10-12 GB | Yes | `eriktonon/gemma4-uncensored:12b` |
-| 10-12 GB | Yes | `hf.co/sugoitoolkit/Sugoi-14B-Ultra-GGUF:Q4_K_M` |
-| 10-12 GB | No | `gemma4:12b` |
-| 16-20 GB | Yes | `eriktonon/gemma4-uncensored:26b` |
-| 16-20 GB | No | `gemma4:26b` |
-| 24 GB | Yes | `eriktonon/gemma4-uncensored:31b` |
-| 24 GB | Yes | `eriktonon/qwen3.8-uncensored:27b` |
-| 24 GB | No | `gemma4:31b` |
-| 40-48 GB | Yes | `huihui_ai/gemma-4-abliterated:48b` |
+| 4 GB | ❌ | `maternion/hy-mt2:1.8b` |
+| 4 GB | ❌ | `hf.co/pfnet/plamo-3-translate-0.8b-GGUF` |
+| 8 GB | ✅ | `eriktonon/qwen3.8-uncensored:9b` |
+| 8 GB | ❌ | `gemma4:e2b` |
+| 8 GB | ❌ | `maternion/hy-mt2:7b` |
+| 10-12 GB | ✅ | `eriktonon/gemma4-uncensored:12b` |
+| 10-12 GB | ✅ | `hf.co/sugoitoolkit/Sugoi-14B-Ultra-GGUF:Q4_K_M` |
+| 10-12 GB | ❌ | `gemma4:12b` |
+| 16-20 GB | ✅ | `eriktonon/gemma4-uncensored:26b` |
+| 16-20 GB | ❌ | `gemma4:26b` |
+| 24 GB | ✅ | `eriktonon/gemma4-uncensored:31b` |
+| 24 GB | ✅ | `eriktonon/qwen3.8-uncensored:27b` |
+| 24 GB | ❌ | `gemma4:31b` |
+| 40-48 GB | ✅ | `huihui_ai/gemma-4-abliterated:48b` |
 
-### Bergamot (Offline NMT, Low VRAM / CPU-Only)
+### Offline NMT (Low VRAM / CPU-Only)
 
-Good choice for laptops, CPU-only PCs, or GPUs with 2 GB VRAM or less. No extra software to install.
+Two offline neural machine translation options for laptops, CPU-only PCs, or GPUs with 2 GB VRAM or less.
+
+#### Bergamot (Built-in)
+
+No extra software to install.
 
 1. In YumeShelf, open your game's **Actions** tab and choose **Translate Game**.
 2. Set **Translation Provider** to **Bergamot (Offline NMT)**.
@@ -65,7 +69,9 @@ What happens on the first run:
 - Otherwise, it downloads the required language pair (or English pivot pair, such as `ja-en` + `en-vi`) automatically with live progress shown in the **Actions** tab.
 - Self-downloaded models live under `<addonDataDir>/bergamot-models/` and are shared across all RPG Maker games. You can inspect or delete them in YumeShelf's **Items** tab under **Bergamot Models** (deleting them removes downloaded offline models for all games; future runs re-download as needed).
 
-Note for low-VRAM JP-to-EN users who want an R18-tolerant offline NMT model: `entai2965/sugoi-v4-ja-en-ctranslate2` (`2 GB or CPU`, R18 Tolerant: Yes) exists as a community option, but it requires an external CTranslate2 runtime and does not run via Ollama or Bergamot.
+#### Sugoi V4 (`entai2965/sugoi-v4-ja-en-ctranslate2`)
+
+Community JP-to-EN option (`2 GB VRAM or CPU`, R18 Tolerant: ✅). Requires an external CTranslate2 runtime and does not run inside YumeShelf via Ollama or Bergamot.
 
 ### Cloud & Other Local Servers
 

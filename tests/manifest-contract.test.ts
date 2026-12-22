@@ -248,9 +248,10 @@ describe('manifest.json & registry/rpgm-pretranslator.json contract', () => {
       }
     }
     const providerField = localManifest.actions[0].inputSchema?.find((f) => f.key === 'provider');
-    expect(providerField?.options).toEqual(['google-gtx', 'ollama', 'bergamot', 'openai', 'deepl']);
+    expect(providerField?.options).toEqual(['google-gtx', 'google-v2', 'ollama', 'bergamot', 'openai', 'deepl']);
     expect(providerField?.optionLabels).toEqual({
       'google-gtx': 'Google Translate (Free)',
+      'google-v2': 'Google Translate V2 (Free, batchexecute)',
       ollama: 'Ollama (Local LLM)',
       bergamot: 'Bergamot (Offline NMT)',
       openai: 'OpenAI-Compatible API',

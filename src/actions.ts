@@ -37,6 +37,7 @@ import {
 } from './translate/providers/bergamot.js';
 import { DeepLProvider } from './translate/providers/deepl.js';
 import { GoogleGtxProvider } from './translate/providers/google-gtx.js';
+import { GoogleV2Provider } from './translate/providers/google-v2.js';
 import { OllamaProvider } from './translate/providers/ollama.js';
 import {
   OPENAI_PROMPT_VERSION,
@@ -209,6 +210,11 @@ async function createProviderAndCacheKey(
       return {
         provider: new GoogleGtxProvider({ redact }),
         keyInput: { provider: 'google-gtx' },
+      };
+    case 'google-v2':
+      return {
+        provider: new GoogleV2Provider({ redact }),
+        keyInput: { provider: 'google-v2' },
       };
     default: {
       const _exhaustive: never = cfg;
@@ -419,6 +425,7 @@ export async function runTranslateAction(
           modelName = bergamotRouteKey;
           break;
         case 'google-gtx':
+        case 'google-v2':
         case 'deepl':
           modelName = undefined;
           break;

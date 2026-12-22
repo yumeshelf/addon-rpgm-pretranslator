@@ -19,7 +19,7 @@ export type TranslationCacheKeyInput =
       readonly routeKey: string;
       readonly modelDigest: string;
     }
-  | { readonly provider: 'google-gtx' | 'deepl' };
+  | { readonly provider: 'google-gtx' | 'google-v2' | 'deepl' };
 
 export interface TranslationCacheOptions {
   readonly addonDataDir: string;
@@ -76,6 +76,7 @@ export function computeModelHash(input: TranslationCacheKeyInput): string {
       }
       return sha256Hex(`${input.routeKey}|${input.modelDigest}`).slice(0, 12);
     case 'google-gtx':
+    case 'google-v2':
     case 'deepl':
       return 'default';
     default: {
