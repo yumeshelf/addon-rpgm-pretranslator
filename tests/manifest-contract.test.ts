@@ -13,9 +13,16 @@ interface ManifestInputField {
   readonly key: string;
   readonly type: string;
   readonly label: string;
+  readonly description?: string;
   readonly required?: boolean;
   readonly default?: string | number | boolean;
   readonly options?: readonly string[];
+  readonly optionLabels?: Readonly<Record<string, string>>;
+  readonly visibleWhen?: {
+    readonly field: string;
+    readonly equals?: string | number | boolean;
+    readonly oneOf?: readonly (string | number | boolean)[];
+  };
 }
 
 interface ManifestAction {
@@ -51,6 +58,7 @@ interface ManifestItemCategory {
   readonly paths?: readonly string[];
   readonly descriptorFile?: string;
   readonly selectableAs?: string;
+  readonly description?: string;
 }
 
 interface ManifestConfigField {
@@ -81,23 +89,44 @@ interface ManifestDoc {
   readonly credentialsSchema: readonly {
     readonly key: string;
     readonly label: string;
+    readonly description?: string;
     readonly envVar: string;
     readonly required: boolean;
   }[];
   readonly actions: readonly ManifestAction[];
 }
 
+function isFieldVisible(
+  field: ManifestInputField,
+  values: Readonly<Record<string, string | undefined>>
+): boolean {
+  const pred = field.visibleWhen;
+  if (!pred) return true;
+  const actual = values[pred.field];
+  if (pred.equals !== undefined) {
+    return actual === String(pred.equals);
+  }
+  if (pred.oneOf !== undefined) {
+    return actual !== undefined && pred.oneOf.map(String).includes(actual);
+  }
+  return true;
+}
+
 function interpolateTemplate(
   template: readonly string[],
-  values: Readonly<Record<string, string | undefined>>
+  values: Readonly<Record<string, string | undefined>>,
+  inputSchema?: readonly ManifestInputField[]
 ): string[] {
+  const fieldMap = new Map((inputSchema ?? []).map((f) => [f.key, f]));
   const out: string[] = [];
   for (let i = 0; i < template.length; i++) {
     const token = template[i];
     const match = /^\{\{([^}]+)\}\}$/.exec(token);
     if (match) {
-      const val = values[match[1]];
-      if (val === undefined) {
+      const key = match[1];
+      const field = fieldMap.get(key);
+      const val = field && !isFieldVisible(field, values) ? undefined : values[key];
+      if (val === undefined || val === '') {
         // Optional placeholder pruning: drop preceding --flag token
         if (out.length > 0 && out[out.length - 1].startsWith('--')) {
           out.pop();
@@ -127,9 +156,11 @@ describe('manifest.json & registry/rpgm-pretranslator.json contract', () => {
     expect(localManifest.manifestVersion).toBe(1);
     expect(localManifest.id).toBe('rpgm-pretranslator');
     expect(localManifest.version).toBe(pkg.version);
+    expect(localManifest.version).toBe('2.1.0');
+    expect(localManifest.author).toBe('loerei');
     expect(localManifest.strategy).toBeUndefined();
     expect(localManifest.category).toBe('translation');
-    expect(localManifest.minAppVersion).toBe('3.2.0');
+    expect(localManifest.minAppVersion).toBe('3.5.0');
     expect(localManifest.cleanOnExitDefault).toBe(false);
     expect(localManifest.pinnedActions).toEqual(['actions_tab']);
     expect(localManifest.directorySwap).toEqual({
@@ -159,7 +190,17 @@ describe('manifest.json & registry/rpgm-pretranslator.json contract', () => {
         root: 'addonDataDir',
         paths: ['cache/{{gameHash}}'],
       },
+      {
+        id: 'bergamot-models',
+        label: 'Bergamot Models',
+        kind: 'path',
+        root: 'addonDataDir',
+        paths: ['bergamot-models'],
+        description: expect.stringContaining('Shared across all RPGM games'),
+      },
     ]);
+    const bergamotCategory = localManifest.itemsSchema?.find((c) => c.id === 'bergamot-models');
+    expect(bergamotCategory?.description).toContain('removes downloaded offline models for all games');
     expect(localManifest.configSchema).toEqual([
       {
         key: 'activeTranslation',
@@ -191,6 +232,9 @@ describe('manifest.json & registry/rpgm-pretranslator.json contract', () => {
       }),
     ]);
 
+    expect(localManifest.credentialsSchema[0]?.description).toBeTruthy();
+    expect(localManifest.credentialsSchema[0]?.description).not.toContain('Ollama');
+
     for (const cred of localManifest.credentialsSchema) {
       expect(cred.label.trim().length).toBeGreaterThan(0);
     }
@@ -203,79 +247,221 @@ describe('manifest.json & registry/rpgm-pretranslator.json contract', () => {
         expect(field.label.trim().length).toBeGreaterThan(0);
       }
     }
+    const providerField = localManifest.actions[0].inputSchema?.find((f) => f.key === 'provider');
+    expect(providerField?.options).toEqual(['google-gtx', 'ollama', 'bergamot', 'openai', 'deepl']);
+    expect(providerField?.optionLabels).toEqual({
+      'google-gtx': 'Google Translate (Free)',
+      ollama: 'Ollama (Local LLM)',
+      bergamot: 'Bergamot (Offline NMT)',
+      openai: 'OpenAI-Compatible API',
+      deepl: 'DeepL API',
+    });
+
     const sourceLangField = localManifest.actions[0].inputSchema?.find(
       (f) => f.key === 'sourceLang'
     );
     expect(sourceLangField).toBeDefined();
     expect(sourceLangField?.required).toBe(false);
     expect(sourceLangField?.default).toBeUndefined();
+    expect(sourceLangField?.description?.toLowerCase()).toContain('bergamot');
 
     // Registry manifest schema and description parity with local manifest
     expect(registryManifest.strategy).toBeUndefined();
     expect(registryManifest.version).toBe(localManifest.version);
+    expect(registryManifest.author).toBe(localManifest.author);
     expect(registryManifest.minAppVersion).toBe(localManifest.minAppVersion);
     expect(registryManifest.cleanOnExitDefault).toBe(localManifest.cleanOnExitDefault);
     expect(registryManifest.pinnedActions).toEqual(localManifest.pinnedActions);
     expect(registryManifest.directorySwap).toEqual(localManifest.directorySwap);
     expect(registryManifest.itemsSchema).toEqual(localManifest.itemsSchema);
     expect(registryManifest.configSchema).toEqual(localManifest.configSchema);
+    expect(registryManifest.credentialsSchema).toEqual(localManifest.credentialsSchema);
     expect(registryManifest.description).toBe(localManifest.description);
     expect(registryManifest.actions).toEqual(localManifest.actions);
   });
 
-  it('maintains argsTemplate <-> parseCliArgs parity for both all-populated and optional-pruned placeholders', () => {
+  it('maintains disjoint 5-provider argsTemplate <-> parseCliArgs parity and sharedModelsDir pruning', () => {
     const gameDir = path.resolve('contract-game');
     const addonDataDir = path.resolve('contract-data');
-    const env = { OPENAI_API_KEY: 'sk-contract-test' };
+    const sharedModelsDir = path.resolve('shared-bergamot-models');
+    const env = { OPENAI_API_KEY: 'sk-contract-test', DEEPL_API_KEY: 'deepl-test:fx' };
 
     const translateAction = localManifest.actions.find((a) => a.id === 'translate')!;
+    const schema = translateAction.inputSchema;
 
-    // 1. All-populated translate args
-    const fullTranslateArgv = interpolateTemplate(translateAction.argsTemplate, {
-      gameDir,
-      addonDataDir,
-      provider: 'openai',
-      targetLang: 'en',
-      sourceLang: 'ja',
-      baseUrl: 'https://api.openai.com/v1',
-      model: 'gpt-4o-mini',
-      maxLineWidth: '48',
-      concurrency: '4',
-    });
-    const parsedFull = parseCliArgs(fullTranslateArgv, env) as TranslateCommand;
-    expect(parsedFull.kind).toBe('translate');
-    expect(parsedFull.sourceLang).toBe('ja');
-    expect(parsedFull.maxLineWidth).toBe(48);
-    expect(parsedFull.concurrency).toBe(4);
-    expect(parsedFull.providerConfig).toEqual({
+    // 1. google-gtx: no base-url, no model, sharedModelsDir pruned when undefined or ""
+    for (const emptyShared of [undefined, ''] as const) {
+      const gtxArgv = interpolateTemplate(
+        translateAction.argsTemplate,
+        {
+          gameDir,
+          addonDataDir,
+          provider: 'google-gtx',
+          targetLang: 'en',
+          openaiBaseUrl: 'https://api.openai.com/v1',
+          openaiModel: 'gpt-4o-mini',
+          ollamaBaseUrl: 'http://127.0.0.1:11434/v1',
+          ollamaModel: 'gemma4:12b',
+          deeplBaseUrl: 'https://api-free.deepl.com',
+          maxLineWidth: '52',
+          concurrency: '3',
+          sharedModelsDir: emptyShared,
+        },
+        schema
+      );
+      expect(gtxArgv).not.toContain('--base-url');
+      expect(gtxArgv).not.toContain('--model');
+      expect(gtxArgv).not.toContain('--shared-models-dir');
+      expect(gtxArgv).not.toContain('--source-lang');
+      const parsed = parseCliArgs(gtxArgv, env) as TranslateCommand;
+      expect(parsed.providerConfig).toEqual({ provider: 'google-gtx' });
+      expect(parsed.sharedModelsDir).toBeUndefined();
+    }
+
+    // 2. openai: only openaiBaseUrl and openaiModel emitted
+    const openaiArgv = interpolateTemplate(
+      translateAction.argsTemplate,
+      {
+        gameDir,
+        addonDataDir,
+        provider: 'openai',
+        targetLang: 'en',
+        sourceLang: 'ja',
+        openaiBaseUrl: 'https://api.openai.com/v1',
+        openaiModel: 'gpt-4o-mini',
+        ollamaBaseUrl: 'http://127.0.0.1:11434/v1',
+        ollamaModel: 'gemma4:12b',
+        deeplBaseUrl: 'https://api-free.deepl.com',
+        maxLineWidth: '48',
+        concurrency: '4',
+      },
+      schema
+    );
+    expect(openaiArgv.filter((t) => t === '--base-url')).toHaveLength(1);
+    expect(openaiArgv.filter((t) => t === '--model')).toHaveLength(1);
+    expect(openaiArgv).not.toContain('gemma4:12b');
+    expect(openaiArgv).not.toContain('https://api-free.deepl.com');
+    const parsedOpenAi = parseCliArgs(openaiArgv, env) as TranslateCommand;
+    expect(parsedOpenAi.sourceLang).toBe('ja');
+    expect(parsedOpenAi.maxLineWidth).toBe(48);
+    expect(parsedOpenAi.concurrency).toBe(4);
+    expect(parsedOpenAi.providerConfig).toEqual({
       provider: 'openai',
       baseUrl: 'https://api.openai.com/v1',
       model: 'gpt-4o-mini',
       apiKey: 'sk-contract-test',
     });
 
-    // 2. Optional-pruned translate args (sourceLang, baseUrl, and model omitted)
-    const prunedTranslateArgv = interpolateTemplate(translateAction.argsTemplate, {
-      gameDir,
-      addonDataDir,
-      provider: 'openai',
-      targetLang: 'en',
-      sourceLang: undefined,
-      baseUrl: undefined,
-      model: undefined,
-      maxLineWidth: '52',
-      concurrency: '3',
-    });
-    expect(prunedTranslateArgv).not.toContain('--source-lang');
-    expect(prunedTranslateArgv).not.toContain('--base-url');
-    expect(prunedTranslateArgv).not.toContain('--model');
-    const parsedPruned = parseCliArgs(prunedTranslateArgv, env) as TranslateCommand;
-    expect(parsedPruned.sourceLang).toBeUndefined();
-    expect(parsedPruned.providerConfig).toEqual({
+    // 3. openai optional-pruned (sourceLang, openaiBaseUrl, openaiModel omitted)
+    const openaiPrunedArgv = interpolateTemplate(
+      translateAction.argsTemplate,
+      {
+        gameDir,
+        addonDataDir,
+        provider: 'openai',
+        targetLang: 'en',
+        maxLineWidth: '52',
+        concurrency: '3',
+      },
+      schema
+    );
+    expect(openaiPrunedArgv).not.toContain('--source-lang');
+    expect(openaiPrunedArgv).not.toContain('--base-url');
+    expect(openaiPrunedArgv).not.toContain('--model');
+    const parsedOpenAiPruned = parseCliArgs(openaiPrunedArgv, env) as TranslateCommand;
+    expect(parsedOpenAiPruned.providerConfig).toEqual({
       provider: 'openai',
       baseUrl: 'https://api.openai.com/v1',
       model: 'gpt-4o-mini',
       apiKey: 'sk-contract-test',
+    });
+
+    // 4. ollama: only ollamaBaseUrl and ollamaModel emitted
+    const ollamaArgv = interpolateTemplate(
+      translateAction.argsTemplate,
+      {
+        gameDir,
+        addonDataDir,
+        provider: 'ollama',
+        targetLang: 'en',
+        sourceLang: 'ja',
+        openaiBaseUrl: 'https://api.openai.com/v1',
+        openaiModel: 'gpt-4o-mini',
+        ollamaBaseUrl: 'http://127.0.0.1:11434/v1',
+        ollamaModel: 'gemma4:12b',
+        deeplBaseUrl: 'https://api-free.deepl.com',
+        maxLineWidth: '52',
+        concurrency: '2',
+      },
+      schema
+    );
+    expect(ollamaArgv.filter((t) => t === '--base-url')).toHaveLength(1);
+    expect(ollamaArgv.filter((t) => t === '--model')).toHaveLength(1);
+    expect(ollamaArgv).not.toContain('gpt-4o-mini');
+    expect(ollamaArgv).not.toContain('https://api-free.deepl.com');
+    const parsedOllama = parseCliArgs(ollamaArgv, {}) as TranslateCommand;
+    expect(parsedOllama.providerConfig).toEqual({
+      provider: 'ollama',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      model: 'gemma4:12b',
+    });
+
+    // 5. bergamot: no base-url, no model, sharedModelsDir forwarded when populated
+    const bergamotArgv = interpolateTemplate(
+      translateAction.argsTemplate,
+      {
+        gameDir,
+        addonDataDir,
+        provider: 'bergamot',
+        targetLang: 'en',
+        sourceLang: 'ja',
+        openaiBaseUrl: 'https://api.openai.com/v1',
+        openaiModel: 'gpt-4o-mini',
+        ollamaBaseUrl: 'http://127.0.0.1:11434/v1',
+        ollamaModel: 'gemma4:12b',
+        deeplBaseUrl: 'https://api-free.deepl.com',
+        maxLineWidth: '52',
+        concurrency: '1',
+        sharedModelsDir,
+      },
+      schema
+    );
+    expect(bergamotArgv).not.toContain('--base-url');
+    expect(bergamotArgv).not.toContain('--model');
+    expect(bergamotArgv).toContain('--shared-models-dir');
+    const parsedBergamot = parseCliArgs(bergamotArgv, {}) as TranslateCommand;
+    expect(parsedBergamot.providerConfig).toEqual({ provider: 'bergamot' });
+    expect(parsedBergamot.sourceLang).toBe('ja');
+    expect(parsedBergamot.sharedModelsDir).toBe(sharedModelsDir);
+
+    // 6. deepl: only deeplBaseUrl emitted, no model
+    const deeplArgv = interpolateTemplate(
+      translateAction.argsTemplate,
+      {
+        gameDir,
+        addonDataDir,
+        provider: 'deepl',
+        targetLang: 'en',
+        sourceLang: 'ja',
+        openaiBaseUrl: 'https://api.openai.com/v1',
+        openaiModel: 'gpt-4o-mini',
+        ollamaBaseUrl: 'http://127.0.0.1:11434/v1',
+        ollamaModel: 'gemma4:12b',
+        deeplBaseUrl: 'https://api-free.deepl.com',
+        maxLineWidth: '52',
+        concurrency: '3',
+      },
+      schema
+    );
+    expect(deeplArgv.filter((t) => t === '--base-url')).toHaveLength(1);
+    expect(deeplArgv).not.toContain('--model');
+    expect(deeplArgv).not.toContain('https://api.openai.com/v1');
+    expect(deeplArgv).not.toContain('http://127.0.0.1:11434/v1');
+    const parsedDeepl = parseCliArgs(deeplArgv, env) as TranslateCommand;
+    expect(parsedDeepl.providerConfig).toEqual({
+      provider: 'deepl',
+      baseUrl: 'https://api-free.deepl.com',
+      apiKey: 'deepl-test:fx',
     });
   });
 
@@ -283,8 +469,8 @@ describe('manifest.json & registry/rpgm-pretranslator.json contract', () => {
     const variant = registryManifest.variants[0];
     expect(variant.runtime).toBe('node');
     expect(variant.entryPoint).toBe('dist/cli.mjs');
-    expect(variant.downloadUrl).toMatch(
-      /^https:\/\/github\.com\/yumeshelf\/addon-rpgm-pretranslator\/releases\/download\/v.+\.zip$/
+    expect(variant.downloadUrl).toBe(
+      `https://github.com/yumeshelf/addon-rpgm-pretranslator/releases/download/v${pkg.version}/rpgm-pretranslator-v${pkg.version}.zip`
     );
     expect(variant.sha256).toMatch(/^[a-f0-9]{64}$/);
 

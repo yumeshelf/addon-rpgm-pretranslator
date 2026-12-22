@@ -2,12 +2,12 @@
   "manifestVersion": 1,
   "id": "rpgm-pretranslator",
   "name": "RPG Maker MV/MZ Pre-Translator",
-  "version": "2.0.0",
-  "author": "YumeShelf",
+  "version": "2.1.0",
+  "author": "loerei",
   "repositoryUrl": "https://github.com/yumeshelf/addon-rpgm-pretranslator",
   "description": "Batch pre-translates RPG Maker MV/MZ games into separate language packs without modifying original game files. Preserves escape codes and resumes interrupted runs.",
   "category": "translation",
-  "minAppVersion": "3.2.0",
+  "minAppVersion": "3.5.0",
   "cleanOnExitDefault": false,
   "pinnedActions": ["actions_tab"],
   "directorySwap": {
@@ -36,6 +36,14 @@
       "kind": "path",
       "root": "addonDataDir",
       "paths": ["cache/{{gameHash}}"]
+    },
+    {
+      "id": "bergamot-models",
+      "label": "Bergamot Models",
+      "kind": "path",
+      "root": "addonDataDir",
+      "paths": ["bergamot-models"],
+      "description": "Offline Bergamot translation models downloaded by this add-on. Shared across all RPGM games (unlike per-game translation cache). Deleting this removes downloaded offline models for all games; future runs re-download them as needed."
     }
   ],
   "configSchema": [
@@ -57,15 +65,15 @@
       "id": "node-universal",
       "runtime": "node",
       "entryPoint": "dist/cli.mjs",
-      "downloadUrl": "https://github.com/yumeshelf/addon-rpgm-pretranslator/releases/download/v2.0.0/rpgm-pretranslator-v2.0.0.zip",
-      "sha256": "126d12b91690921da7226d9b283a22fa99b8a882bf83717ee444be5d61c10a24"
+      "downloadUrl": "https://github.com/yumeshelf/addon-rpgm-pretranslator/releases/download/v2.1.0/rpgm-pretranslator-v2.1.0.zip",
+      "sha256": "520001de8be579c82ab6f5ac51f3eecdbfdf5d595cc6267a177c3fde3ba725ed"
     }
   ],
   "credentialsSchema": [
     {
       "key": "openaiApiKey",
       "label": "OpenAI-Compatible API Key",
-      "description": "API key for remote OpenAI-compatible endpoints (optional for local loopback endpoints such as Ollama or LM Studio).",
+      "description": "API key for remote OpenAI-compatible endpoints (optional for local loopback endpoints such as LM Studio).",
       "envVar": "OPENAI_API_KEY",
       "required": false
     },
@@ -98,20 +106,35 @@
         "--source-lang",
         "{{sourceLang}}",
         "--base-url",
-        "{{baseUrl}}",
+        "{{openaiBaseUrl}}",
         "--model",
-        "{{model}}",
+        "{{openaiModel}}",
+        "--base-url",
+        "{{ollamaBaseUrl}}",
+        "--model",
+        "{{ollamaModel}}",
+        "--base-url",
+        "{{deeplBaseUrl}}",
         "--max-line-width",
         "{{maxLineWidth}}",
         "--concurrency",
-        "{{concurrency}}"
+        "{{concurrency}}",
+        "--shared-models-dir",
+        "{{sharedModelsDir}}"
       ],
       "inputSchema": [
         {
           "key": "provider",
           "type": "select",
           "label": "Translation Provider",
-          "options": ["openai", "google-gtx", "deepl"],
+          "options": ["google-gtx", "ollama", "bergamot", "openai", "deepl"],
+          "optionLabels": {
+            "google-gtx": "Google Translate (Free)",
+            "ollama": "Ollama (Local LLM)",
+            "bergamot": "Bergamot (Offline NMT)",
+            "openai": "OpenAI-Compatible API",
+            "deepl": "DeepL API"
+          },
           "default": "google-gtx",
           "required": true
         },
@@ -126,22 +149,66 @@
           "key": "sourceLang",
           "type": "string",
           "label": "Source Language",
-          "description": "Optional source language tag (e.g. \"ja\", \"zh-CN\"). Leave blank for auto-detection.",
+          "description": "Optional source language tag (e.g. \"ja\", \"zh-CN\"). Leave blank for auto-detection. A non-auto source language is required when using Bergamot offline NMT.",
           "required": false
         },
         {
-          "key": "baseUrl",
+          "key": "openaiBaseUrl",
           "type": "string",
-          "label": "Custom Base URL",
-          "description": "Optional base URL override for OpenAI-compatible (including local loopback) or HTTPS DeepL endpoints.",
-          "required": false
+          "label": "OpenAI Base URL",
+          "description": "Base URL for OpenAI-compatible endpoints (e.g. OpenAI or LM Studio).",
+          "default": "https://api.openai.com/v1",
+          "required": false,
+          "visibleWhen": {
+            "field": "provider",
+            "equals": "openai"
+          }
         },
         {
-          "key": "model",
+          "key": "openaiModel",
           "type": "string",
-          "label": "Model Name",
-          "description": "Optional model identifier for OpenAI-compatible providers (defaults to gpt-4o-mini).",
-          "required": false
+          "label": "OpenAI Model",
+          "description": "Model identifier for OpenAI-compatible providers.",
+          "default": "gpt-4o-mini",
+          "required": false,
+          "visibleWhen": {
+            "field": "provider",
+            "equals": "openai"
+          }
+        },
+        {
+          "key": "ollamaBaseUrl",
+          "type": "string",
+          "label": "Ollama Server URL",
+          "description": "Local Ollama server URL (OpenAI-compatible /v1 endpoint).",
+          "default": "http://127.0.0.1:11434/v1",
+          "required": false,
+          "visibleWhen": {
+            "field": "provider",
+            "equals": "ollama"
+          }
+        },
+        {
+          "key": "ollamaModel",
+          "type": "string",
+          "label": "Ollama Model",
+          "description": "Installed Ollama model name (for example, \"gemma4:12b\"). Run \"ollama pull <model>\" first.",
+          "required": true,
+          "visibleWhen": {
+            "field": "provider",
+            "equals": "ollama"
+          }
+        },
+        {
+          "key": "deeplBaseUrl",
+          "type": "string",
+          "label": "DeepL Base URL",
+          "description": "Optional HTTPS base URL override for DeepL Free (:fx) or DeepL Pro endpoints.",
+          "required": false,
+          "visibleWhen": {
+            "field": "provider",
+            "equals": "deepl"
+          }
         },
         {
           "key": "maxLineWidth",
