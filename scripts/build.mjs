@@ -1,5 +1,6 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
+import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as zlib from 'node:zlib';
@@ -150,10 +151,32 @@ async function buildBundleAndZip() {
     outfile: cliOutPath,
   });
 
+  const require = createRequire(import.meta.url);
+  const bergamotPkgDir = path.dirname(
+    require.resolve('@browsermt/bergamot-translator/package.json')
+  );
+  const bergamotAssets = [
+    'bergamot-translator-worker.js',
+    'bergamot-translator-worker.wasm',
+  ];
+  const distBergamotDir = path.join(distDir, 'bergamot');
+  fs.mkdirSync(distBergamotDir, { recursive: true });
+  const bergamotZipEntries = [];
+  for (const fileName of bergamotAssets) {
+    const srcPath = path.join(bergamotPkgDir, 'worker', fileName);
+    const buf = fs.readFileSync(srcPath);
+    fs.writeFileSync(path.join(distBergamotDir, fileName), buf);
+    bergamotZipEntries.push({
+      name: `dist/bergamot/${fileName}`,
+      content: buf,
+    });
+  }
+
   const zipEntries = [
     { name: 'LICENSE', content: fs.readFileSync(path.join(repoRoot, 'LICENSE'), 'utf8') },
     { name: 'manifest.json', content: fs.readFileSync(path.join(repoRoot, 'manifest.json'), 'utf8') },
     { name: 'dist/cli.mjs', content: fs.readFileSync(cliOutPath, 'utf8') },
+    ...bergamotZipEntries,
   ];
 
   const zipBuf = createDeterministicZip(zipEntries);
