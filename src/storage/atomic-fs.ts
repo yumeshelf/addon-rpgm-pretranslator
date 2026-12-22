@@ -128,3 +128,22 @@ export async function writeFileAtomic(
     }
   }
 }
+
+/**
+ * Reads up to `maxBytes + 1` bytes from an open file descriptor, looping to handle short reads.
+ * Returning `maxBytes + 1` bytes lets callers detect oversize files without reading unbounded data.
+ */
+export async function readBoundedFromHandle(
+  handle: fs.FileHandle,
+  maxBytes: number
+): Promise<Buffer> {
+  const cap = maxBytes + 1;
+  const buf = Buffer.allocUnsafe(cap);
+  let totalRead = 0;
+  while (totalRead < cap) {
+    const { bytesRead } = await handle.read(buf, totalRead, cap - totalRead, totalRead);
+    if (bytesRead === 0) break;
+    totalRead += bytesRead;
+  }
+  return buf.subarray(0, totalRead);
+}

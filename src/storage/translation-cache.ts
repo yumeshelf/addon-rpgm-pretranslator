@@ -5,15 +5,21 @@ import { normalizeSourceLang, sanitizeTargetLangSegment } from '../utils/lang.js
 import { assertContainedPath, computeGameHash } from '../utils/path-safety.js';
 import { FORBIDDEN_KEYS } from '../utils/validation.js';
 import { sha256Hex, writeFileAtomic } from './atomic-fs.js';
+import { SHA256_HEX_REGEX } from './bergamot-manifest.js';
 
 export type TranslationCacheKeyInput =
   | {
-      readonly provider: 'openai';
+      readonly provider: 'openai' | 'ollama';
       readonly normalizedBaseUrl: string;
       readonly modelId: string;
       readonly promptVersion: string;
     }
-  | { readonly provider: 'google-gtx' | 'deepl' };
+  | {
+      readonly provider: 'bergamot';
+      readonly routeKey: string;
+      readonly modelDigest: string;
+    }
+  | { readonly provider: 'google-gtx' | 'google-v2' | 'deepl' };
 
 export interface TranslationCacheOptions {
   readonly addonDataDir: string;
@@ -52,13 +58,34 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * Computes a deterministic cache model hash for the selected translation provider.
  */
 export function computeModelHash(input: TranslationCacheKeyInput): string {
-  if (input.provider === 'openai') {
-    return sha256Hex(`${input.normalizedBaseUrl}|${input.modelId}|${input.promptVersion}`).slice(
-      0,
-      12
-    );
+  switch (input.provider) {
+    case 'openai':
+    case 'ollama':
+      return sha256Hex(`${input.normalizedBaseUrl}|${input.modelId}|${input.promptVersion}`).slice(
+        0,
+        12
+      );
+    case 'bergamot':
+      if (!input.routeKey || input.routeKey.trim().length === 0) {
+        throw new RangeError('bergamot cache key requires a non-empty routeKey');
+      }
+      if (!SHA256_HEX_REGEX.test(input.modelDigest)) {
+        throw new RangeError(
+          'bergamot cache key requires a lowercase 64-hex SHA-256 modelDigest'
+        );
+      }
+      return sha256Hex(`${input.routeKey}|${input.modelDigest}`).slice(0, 12);
+    case 'google-gtx':
+    case 'google-v2':
+    case 'deepl':
+      return 'default';
+    default: {
+      const _exhaustive: never = input;
+      throw new Error(
+        `Unhandled provider in computeModelHash: ${String((_exhaustive as { provider?: unknown }).provider)}`
+      );
+    }
   }
-  return 'default';
 }
 
 export class TranslationCache {

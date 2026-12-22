@@ -1,6 +1,6 @@
 {
   "name": "addon-rpgm-pretranslator",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -13,6 +13,7 @@
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
+    "@browsermt/bergamot-translator": "^0.4.9",
     "@types/node": "26.6.11",
     "esbuild": "^0.25.0",
     "typescript": "7.0.2",

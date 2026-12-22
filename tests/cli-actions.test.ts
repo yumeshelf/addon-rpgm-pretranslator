@@ -6,13 +6,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runTranslateAction } from '../src/actions.js';
 import {
   CliUsageError,
+  collectProviderSecrets,
   parseCliArgs,
   type TranslateCommand,
 } from '../src/cli-args.js';
 import { createFatalCrashHandler } from '../src/cli.js';
 import { createProgressReporter, type ProgressEvent } from '../src/progress.js';
-import type { writeFileAtomic } from '../src/storage/atomic-fs.js';
+import { sha256Hex, type writeFileAtomic } from '../src/storage/atomic-fs.js';
+import type { BergamotModelManifestEntry } from '../src/storage/bergamot-manifest.js';
 import { TranslationCache } from '../src/storage/translation-cache.js';
+import type { BergamotWasmModule } from '../src/translate/providers/bergamot.js';
 import {
   DEFAULT_OPENAI_BASE_URL,
   DEFAULT_OPENAI_MODEL,
@@ -1069,10 +1072,11 @@ describe('runTranslateAction in-process streaming, security & teardown tests', (
       concurrency: 1,
     };
 
-    // (a) Existing legacy backup rejects with actionable message
+    // (a) Existing legacy backup with empty {} manifest.json fails closed and preserves backup
     await expect(runTranslateAction(cmd, { progress: () => {} })).rejects.toThrow(
-      new RegExp(`backups/${gameHash}/.*manifest\\.json.*files/`)
+      /Legacy v1 backup migration failed during Phase 1 verify/
     );
+    expect(await fs.readFile(path.join(legacyDir, 'manifest.json'), 'utf8')).toBe('{}');
     expect(httpCalls).toBe(0);
     expect(await fs.readdir(gameDir)).not.toContain('data.yumeshelf-lang-en');
     expect(await fs.readFile(path.join(dataDir, 'System.json'), 'utf8')).toBe(originalSystem);
@@ -1394,5 +1398,387 @@ describe('runTranslateAction plugins.js integration', () => {
       { progress: () => {}, warnFn: (msg) => quietWarnings.push(msg) }
     );
     expect(quietWarnings).toHaveLength(0);
+  });
+
+  it('expands AggregateError.errors (undici dual-stack, >4 truncation, empty AggregateError, secret redaction)', () => {
+    const secret = 'sk-agg-secret-4321';
+    const redact = createSecretRedactor({ secrets: [secret] });
+    const runFormat = (err: unknown): string => {
+      let out = '';
+      createFatalCrashHandler({
+        getRedact: () => redact,
+        getVerbosity: () => 'normal',
+        writeStderr: (c) => {
+          out += c;
+        },
+        exit: vi.fn(),
+      })(err);
+      return out;
+    };
+
+    const undiciErr = new TypeError('fetch failed', {
+      cause: new AggregateError([
+        Object.assign(new Error('connect ECONNREFUSED ::1:11434'), { code: 'ECONNREFUSED' }),
+        Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:11434'), { code: 'ECONNREFUSED' }),
+      ]),
+    });
+    const undiciOut = runFormat(undiciErr);
+    expect(undiciOut).toContain('ECONNREFUSED');
+    expect(undiciOut).toContain('127.0.0.1:11434');
+    expect(undiciOut).not.toContain('-> )');
+
+    const manyAgg = new AggregateError([
+      { code: 'E1' },
+      { code: 'E2' },
+      { code: 'E3' },
+      { code: 'E4' },
+      { code: 'E5' },
+    ]);
+    const manyOut = runFormat(manyAgg);
+    expect(manyOut).toContain('[E1]');
+    expect(manyOut).toContain('[E4]');
+    expect(manyOut).not.toContain('[E5]');
+    expect(manyOut).toContain('+1 more');
+
+    const emptyOut = runFormat(new AggregateError([]));
+    expect(emptyOut).toContain('AggregateError');
+    expect(emptyOut).not.toContain('-> )');
+
+    const secretAgg = new AggregateError([new Error(`boom ${secret}`)]);
+    const secretOut = runFormat(secretAgg);
+    expect(secretOut).toContain('[REDACTED]');
+    expect(secretOut).not.toContain(secret);
+  });
+
+  it('collectProviderSecrets covers all provider branches and strips ollama credentials', () => {
+    expect(collectProviderSecrets({ provider: 'openai', baseUrl: DEFAULT_OPENAI_BASE_URL, model: 'm', apiKey: '  sk-pad  ' })).toEqual(['  sk-pad  ']);
+    expect(collectProviderSecrets({ provider: 'openai', baseUrl: DEFAULT_OPENAI_BASE_URL, model: 'm', apiKey: '   ' })).toEqual([]);
+    expect(collectProviderSecrets({ provider: 'openai', baseUrl: DEFAULT_OPENAI_BASE_URL, model: 'm' })).toEqual([]);
+    expect(collectProviderSecrets({ provider: 'deepl', apiKey: 'dk:fx' })).toEqual(['dk:fx']);
+    expect(collectProviderSecrets({ provider: 'deepl', apiKey: '   ' })).toEqual([]);
+    expect(collectProviderSecrets({ provider: 'google-gtx' })).toEqual([]);
+    expect(collectProviderSecrets({ provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'gemma4:12b' })).toEqual([]);
+
+    // parseCliArgs rejects missing/invalid --model for ollama and ignores OPENAI_API_KEY
+    const baseArgs = ['translate', '--game-dir', path.resolve('game'), '--addon-data-dir', path.resolve('data'), '--target-lang', 'en', '--provider', 'ollama'];
+    expect(() => parseCliArgs(baseArgs, { OPENAI_API_KEY: 'sk-ignored' })).toThrow(CliUsageError);
+    expect(() => parseCliArgs([...baseArgs, '--model', '   '], { OPENAI_API_KEY: 'sk-ignored' })).toThrow(CliUsageError);
+    const parsed = parseCliArgs([...baseArgs, '--model', 'gemma4:12b'], { OPENAI_API_KEY: 'sk-ignored' });
+    expect(parsed.providerConfig.provider).toBe('ollama');
+    expect('apiKey' in parsed.providerConfig).toBe(false);
+  });
+
+  it('runs ollama translate end-to-end without Authorization header and writes provider:ollama metadata', async () => {
+    const gameDir = await makeTempDir('rpgm-ollama-game-');
+    const addonDataDir = await makeTempDir('rpgm-ollama-data-');
+    await seedMzGame(gameDir, { 'System.json': JSON.stringify({ gameTitle: '勇者' }) });
+
+    let authHeader: string | undefined = 'unset';
+    const { url } = await startMockServer((req, body, res) => {
+      authHeader = req.headers.authorization;
+      const items = parseOpenAiRequestItems(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(buildOpenAiResponse(items.map((it) => ({ id: it.id, text: 'Hero' }))));
+    });
+
+    await runTranslateAction(
+      {
+        kind: 'translate',
+        verbosity: 'normal',
+        gameDir,
+        addonDataDir,
+        targetLang: 'en',
+        providerConfig: { provider: 'ollama', baseUrl: url, model: 'gemma4:12b' },
+        maxLineWidth: 52,
+        concurrency: 1,
+      },
+      { progress: () => {} }
+    );
+
+    expect(authHeader).toBeUndefined();
+    const descriptor = JSON.parse(
+      await fs.readFile(path.join(gameDir, 'data.yumeshelf-lang-en', '.yumeshelf-item.json'), 'utf8')
+    ) as { provider?: string; model?: string; metadata?: { provider?: string; model?: string } };
+    const meta = descriptor.metadata ?? descriptor;
+    expect(meta.provider).toBe('ollama');
+    expect(meta.model).toBe('gemma4:12b');
+  });
+});
+
+describe('Bergamot CLI flags, redaction, progress monotonicity, and teardown', () => {
+  it('enforces explicit --source-lang for bergamot, returns [] secrets, and rejects control chars without echoing raw --shared-models-dir', () => {
+    expect(collectProviderSecrets({ provider: 'bergamot' })).toEqual([]);
+
+    const baseArgs = [
+      'translate',
+      '--game-dir',
+      path.join(os.tmpdir(), 'game-x'),
+      '--addon-data-dir',
+      path.join(os.tmpdir(), 'data-x'),
+      '--target-lang',
+      'en',
+      '--provider',
+      'bergamot',
+    ];
+
+    expect(() => parseCliArgs(baseArgs, {})).toThrow(CliUsageError);
+    expect(() => parseCliArgs([...baseArgs, '--source-lang', 'auto'], {})).toThrow(CliUsageError);
+
+    const parsed = parseCliArgs(
+      [...baseArgs, '--source-lang', 'ja', '--shared-models-dir', path.join(os.tmpdir(), 'shared-models')],
+      {}
+    );
+    expect(parsed.providerConfig.provider).toBe('bergamot');
+    expect(parsed.sourceLang).toBe('ja');
+    expect(parsed.sharedModelsDir).toBe(path.resolve(path.join(os.tmpdir(), 'shared-models')));
+
+    // Ignored cleanly on non-bergamot providers while still captured for redaction
+    const gtxWithShared = parseCliArgs(
+      [
+        'translate',
+        '--game-dir',
+        path.join(os.tmpdir(), 'game-x'),
+        '--addon-data-dir',
+        path.join(os.tmpdir(), 'data-x'),
+        '--target-lang',
+        'en',
+        '--provider',
+        'google-gtx',
+        '--shared-models-dir',
+        path.join(os.tmpdir(), 'secret-shared-dir'),
+      ],
+      {}
+    );
+    expect(gtxWithShared.sharedModelsDir).toContain('secret-shared-dir');
+
+    // Control char rejection must not echo sentinel folder name
+    let caught: unknown;
+    try {
+      parseCliArgs(
+        [
+          ...baseArgs,
+          '--source-lang',
+          'ja',
+          '--shared-models-dir',
+          'SENTINEL_LEAK_FOLDER\u0007',
+        ],
+        {}
+      );
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(CliUsageError);
+    expect((caught as Error).message).not.toContain('SENTINEL_LEAK_FOLDER');
+  });
+
+  it('rejects same-language and primary-subtag collisions before Step A/B/C or cache construction', async () => {
+    const gameDir = await makeTempDir('rpgm-bergamot-noop-game-');
+    const addonDataDir = path.join(await makeTempDir('rpgm-bergamot-noop-base-'), 'nonexistent-data');
+    await seedMzGame(gameDir, { 'System.json': JSON.stringify({ gameTitle: 'Test' }) });
+    const fetchSpy = vi.fn();
+
+    for (const [src, tgt] of [
+      ['en', 'en'],
+      ['zh-CN', 'zh-TW'],
+    ]) {
+      await expect(
+        runTranslateAction(
+          {
+            kind: 'translate',
+            verbosity: 'normal',
+            gameDir,
+            addonDataDir,
+            sourceLang: src,
+            targetLang: tgt,
+            providerConfig: { provider: 'bergamot' },
+            maxLineWidth: 52,
+            concurrency: 1,
+          },
+          { progress: () => {}, bergamotFetchFn: fetchSpy as unknown as typeof fetch }
+        )
+      ).rejects.toMatchObject({ code: 'UNSUPPORTED_LANGUAGE_PAIR', retryable: false });
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+    await expect(fs.lstat(addonDataDir)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('maintains monotonic progress (0 -> 2 -> 2..9 -> 10 -> ... -> 100), disposes WASM resources, and unmasks cache.waitForIdle() errors', async () => {
+    const gameDir = await makeTempDir('rpgm-bergamot-act-game-');
+    const addonDataDir = await makeTempDir('rpgm-bergamot-act-data-');
+    await seedMzGame(gameDir, { 'System.json': JSON.stringify({ gameTitle: '勇者' }) });
+
+    const modelPayload = Buffer.from('MODEL_DATA_1234567890');
+    const vocabPayload = Buffer.from('VOCAB_DATA_1234567890');
+    const catalog: readonly BergamotModelManifestEntry[] = [
+      {
+        pairId: 'ja-en',
+        from: 'ja',
+        to: 'en',
+        version: 'test-v1',
+        license: 'MPL-2.0',
+        totalBytes: modelPayload.byteLength + vocabPayload.byteLength,
+        artifacts: [
+          {
+            role: 'model',
+            filename: 'model.jaen.bin',
+            url: 'https://storage.googleapis.com/test/model.jaen.bin',
+            bytes: modelPayload.byteLength,
+            sha256: sha256Hex(modelPayload),
+          },
+          {
+            role: 'vocab',
+            filename: 'vocab.jaen.spm',
+            url: 'https://storage.googleapis.com/test/vocab.jaen.spm',
+            bytes: vocabPayload.byteLength,
+            sha256: sha256Hex(vocabPayload),
+          },
+        ],
+      },
+    ];
+
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      const data = url.endsWith('.bin') ? modelPayload : vocabPayload;
+      return new Response(new Uint8Array(data), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const modelDeletes = vi.fn();
+    const serviceDeletes = vi.fn();
+    const fakeWasm: BergamotWasmModule = {
+      asm: {},
+      AlignedMemory: class {
+        private view: Int8Array;
+        constructor(size: number) {
+          this.view = new Int8Array(size);
+        }
+        getByteArrayView() {
+          return this.view;
+        }
+        size() {
+          return this.view.byteLength;
+        }
+        delete() {}
+      },
+      AlignedMemoryList: class {
+        push_back() {}
+        size() {
+          return 1;
+        }
+        delete() {}
+      },
+      TranslationModel: class {
+        delete() {
+          modelDeletes();
+        }
+      },
+      BlockingService: class {
+        translate(_m: unknown, input: { items: string[] }) {
+          return {
+            size: () => input.items.length,
+            get: () => ({ getTranslatedText: () => 'Hero' }),
+            delete() {},
+          };
+        }
+        delete() {
+          serviceDeletes();
+        }
+      },
+      VectorString: class {
+        items: string[] = [];
+        push_back(t: string) {
+          this.items.push(t);
+        }
+        size() {
+          return this.items.length;
+        }
+        delete() {}
+      },
+      VectorResponseOptions: class {
+        push_back() {}
+        size() {
+          return 1;
+        }
+        delete() {}
+      },
+    } as unknown as BergamotWasmModule;
+
+    const progressEvents: ProgressEvent[] = [];
+    await runTranslateAction(
+      {
+        kind: 'translate',
+        verbosity: 'normal',
+        gameDir,
+        addonDataDir,
+        sourceLang: 'ja',
+        targetLang: 'en',
+        providerConfig: { provider: 'bergamot' },
+        maxLineWidth: 52,
+        concurrency: 2,
+      },
+      {
+        progress: (ev) => progressEvents.push(ev),
+        bergamotCatalog: catalog,
+        bergamotFetchFn: fetchFn,
+        bergamotRuntimeFactory: async () => fakeWasm,
+      }
+    );
+
+    expect(progressEvents.length).toBeGreaterThanOrEqual(4);
+    expect(progressEvents[0].percent).toBe(0);
+    expect(progressEvents[progressEvents.length - 1].percent).toBe(100);
+    for (let i = 1; i < progressEvents.length; i++) {
+      expect(progressEvents[i].percent).toBeGreaterThanOrEqual(progressEvents[i - 1].percent);
+    }
+    expect(modelDeletes).toHaveBeenCalledTimes(1);
+    expect(serviceDeletes).toHaveBeenCalledTimes(1);
+
+    // Ensure cache.waitForIdle() failure is NOT masked when provider.dispose() throws
+    const warnings: string[] = [];
+    const throwingDisposeWasm = {
+      ...fakeWasm,
+      BlockingService: class {
+        translate(_m: unknown, input: { items: string[] }) {
+          return {
+            size: () => input.items.length,
+            get: () => ({ getTranslatedText: () => 'Hero' }),
+            delete() {},
+          };
+        }
+        delete() {
+          throw new Error('dispose secondary boom');
+        }
+      },
+    } as unknown as BergamotWasmModule;
+    const cacheIdleSpy = vi
+      .spyOn(TranslationCache.prototype, 'waitForIdle')
+      .mockRejectedValueOnce(new Error('cache flush primary boom'));
+
+    try {
+      await expect(
+        runTranslateAction(
+          {
+            kind: 'translate',
+            verbosity: 'normal',
+            gameDir,
+            addonDataDir,
+            sourceLang: 'ja',
+            targetLang: 'en',
+            providerConfig: { provider: 'bergamot' },
+            maxLineWidth: 52,
+            concurrency: 1,
+          },
+          {
+            progress: () => {},
+            warnFn: (msg) => warnings.push(msg),
+            bergamotCatalog: catalog,
+            bergamotFetchFn: fetchFn,
+            bergamotRuntimeFactory: async () => throwingDisposeWasm,
+          }
+        )
+      ).rejects.toThrow('cache flush primary boom');
+      expect(warnings.some((w) => w.includes('dispose secondary boom'))).toBe(true);
+    } finally {
+      cacheIdleSpy.mockRestore();
+    }
   });
 });

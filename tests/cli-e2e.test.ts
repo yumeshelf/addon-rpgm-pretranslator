@@ -5,8 +5,11 @@ import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { runTranslateAction } from '../src/actions.js';
+import type { BergamotModelManifestEntry } from '../src/storage/bergamot-manifest.js';
 import { TranslationCache } from '../src/storage/translation-cache.js';
+import type { BergamotWasmModule } from '../src/translate/providers/bergamot.js';
 import { OPENAI_PROMPT_VERSION } from '../src/translate/providers/openai-compatible.js';
 import type { ProgressEvent } from '../src/progress.js';
 
@@ -804,6 +807,254 @@ describe('CLI Subprocess E2E (dist/cli.mjs)', () => {
         expect(cache.size).toBe(25);
         expect(cache.get('項目1')).toBe('項目1-en');
       }
+    }
+  );
+
+  it('runs ollama subprocess E2E against a loopback mock server with descriptor metadata and pristine originals', async () => {
+    const gameDir = await makeTempDir('rpgm-ollama-e2e-');
+    const addonDataDir = await makeTempDir('rpgm-ollama-data-');
+    const { dataDir, originalHashes } = await seedFixtureGame(gameDir, 'data');
+
+    const { url } = await startMockServer((_req, body, res) => {
+      const items = parseOpenAiRequestItems(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(buildOpenAiResponse(items.map((it) => ({ id: it.id, text: `${it.text}-OLLAMA` }))));
+    });
+
+    const runRes = await runCliSubprocess([
+      'translate',
+      '--game-dir',
+      gameDir,
+      '--addon-data-dir',
+      addonDataDir,
+      '--provider',
+      'ollama',
+      '--base-url',
+      url,
+      '--model',
+      'gemma4:12b',
+      '--source-lang',
+      'ja',
+      '--target-lang',
+      'en',
+      '--concurrency',
+      '1',
+    ]);
+    expect(runRes.code).toBe(0);
+    const events = parseJsonStreamStdout(runRes.stdout);
+    expect(events.at(-1)!.percent).toBe(100);
+
+    const sidecarDir = path.join(gameDir, 'data.yumeshelf-lang-en');
+    const descriptor = JSON.parse(
+      await fs.readFile(path.join(sidecarDir, '.yumeshelf-item.json'), 'utf8')
+    ) as { swapTarget: string; metadata: Record<string, string> };
+    expect(descriptor.swapTarget).toBe('data');
+    expect(descriptor.metadata.provider).toBe('ollama');
+    expect(descriptor.metadata.model).toBe('gemma4:12b');
+    expect(descriptor.metadata.sourceLang).toBe('ja');
+    expect(descriptor.metadata.targetLang).toBe('en');
+
+    const translatedMap = JSON.parse(
+      await fs.readFile(path.join(sidecarDir, 'Map001.json'), 'utf8')
+    ) as { displayName: string };
+    expect(translatedMap.displayName).toBe('始まりの村-OLLAMA');
+
+    for (const [name, expectedHash] of originalHashes) {
+      expect(sha256Buffer(await fs.readFile(path.join(dataDir, name)))).toBe(expectedHash);
+    }
+  });
+
+  it('runs bergamot full pipeline E2E in-process with read-only sharedModelsDir reuse and deterministic WASM teardown', async () => {
+    const gameDir = await makeTempDir('rpgm-bergamot-e2e-');
+    const addonDataDir = await makeTempDir('rpgm-bergamot-data-');
+    const sharedModelsDir = await makeTempDir('rpgm-bergamot-shared-');
+    const { dataDir, originalHashes } = await seedFixtureGame(gameDir, 'data');
+
+    const modelPayload = Buffer.from('synthetic-bergamot-model');
+    const vocabPayload = Buffer.from('synthetic-bergamot-vocab');
+    const catalog: readonly BergamotModelManifestEntry[] = [
+      {
+        pairId: 'ja-en',
+        from: 'ja',
+        to: 'en',
+        version: 'v1',
+        license: 'MPL-2.0',
+        totalBytes: modelPayload.byteLength + vocabPayload.byteLength,
+        artifacts: [
+          {
+            role: 'model',
+            filename: 'model.jaen.bin',
+            url: 'https://storage.googleapis.com/test/model.jaen.bin',
+            bytes: modelPayload.byteLength,
+            sha256: sha256Buffer(modelPayload),
+          },
+          {
+            role: 'vocab',
+            filename: 'vocab.jaen.spm',
+            url: 'https://storage.googleapis.com/test/vocab.jaen.spm',
+            bytes: vocabPayload.byteLength,
+            sha256: sha256Buffer(vocabPayload),
+          },
+        ],
+      },
+    ];
+
+    const pairDir = path.join(sharedModelsDir, 'ja-en');
+    await fs.mkdir(pairDir, { recursive: true });
+    await fs.writeFile(path.join(pairDir, 'model.jaen.bin'), modelPayload);
+    await fs.writeFile(path.join(pairDir, 'vocab.jaen.spm'), vocabPayload);
+
+    const sharedBefore = new Map<string, string>();
+    for (const name of (await fs.readdir(pairDir)).sort()) {
+      sharedBefore.set(name, sha256Buffer(await fs.readFile(path.join(pairDir, name))));
+    }
+
+    const fetchFn = vi.fn(async () => {
+      throw new Error('bergamotFetchFn must not be called when sharedModelsDir has verified pair');
+    }) as unknown as typeof fetch;
+
+    const modelDeletes = vi.fn();
+    const serviceDeletes = vi.fn();
+    const fakeWasm: BergamotWasmModule = {
+      asm: {},
+      AlignedMemory: class {
+        private view: Int8Array;
+        constructor(size: number) {
+          this.view = new Int8Array(size);
+        }
+        getByteArrayView() {
+          return this.view;
+        }
+        size() {
+          return this.view.byteLength;
+        }
+        delete() {}
+      },
+      AlignedMemoryList: class {
+        push_back() {}
+        size() {
+          return 1;
+        }
+        delete() {}
+      },
+      TranslationModel: class {
+        delete() {
+          modelDeletes();
+        }
+      },
+      BlockingService: class {
+        translate(_m: unknown, input: { items: string[] }) {
+          return {
+            size: () => input.items.length,
+            get: (idx: number) => ({
+              getTranslatedText: () => `${input.items[idx]}-BRG`,
+            }),
+            delete() {},
+          };
+        }
+        delete() {
+          serviceDeletes();
+        }
+      },
+      VectorString: class {
+        items: string[] = [];
+        push_back(t: string) {
+          this.items.push(t);
+        }
+        size() {
+          return this.items.length;
+        }
+        delete() {}
+      },
+      VectorResponseOptions: class {
+        push_back() {}
+        size() {
+          return 1;
+        }
+        delete() {}
+      },
+    } as unknown as BergamotWasmModule;
+
+    const progressEvents: ProgressEvent[] = [];
+    await runTranslateAction(
+      {
+        kind: 'translate',
+        verbosity: 'normal',
+        gameDir,
+        addonDataDir,
+        sharedModelsDir,
+        sourceLang: 'ja',
+        targetLang: 'en',
+        providerConfig: { provider: 'bergamot' },
+        maxLineWidth: 52,
+        concurrency: 1,
+      },
+      {
+        progress: (ev) => progressEvents.push(ev),
+        bergamotCatalog: catalog,
+        bergamotFetchFn: fetchFn,
+        bergamotRuntimeFactory: async () => fakeWasm,
+      }
+    );
+
+    expect(progressEvents.at(-1)!.percent).toBe(100);
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(modelDeletes).toHaveBeenCalledTimes(1);
+    expect(serviceDeletes).toHaveBeenCalledTimes(1);
+
+    // (a) sidecar output and .yumeshelf-item.json descriptor
+    const sidecarDir = path.join(gameDir, 'data.yumeshelf-lang-en');
+    const descriptor = JSON.parse(
+      await fs.readFile(path.join(sidecarDir, '.yumeshelf-item.json'), 'utf8')
+    ) as { swapTarget: string; metadata: Record<string, string> };
+    expect(descriptor.swapTarget).toBe('data');
+    expect(descriptor.metadata.provider).toBe('bergamot');
+    expect(descriptor.metadata.model).toBe('ja-en');
+    expect(descriptor.metadata.sourceLang).toBe('ja');
+    expect(descriptor.metadata.targetLang).toBe('en');
+
+    const translatedMap = JSON.parse(
+      await fs.readFile(path.join(sidecarDir, 'Map001.json'), 'utf8')
+    ) as { displayName: string };
+    expect(translatedMap.displayName).toBe('始まりの村-BRG');
+
+    // (b) read-only sharedModelsDir untouched and zero mutation
+    const sharedAfter = new Map<string, string>();
+    for (const name of (await fs.readdir(pairDir)).sort()) {
+      sharedAfter.set(name, sha256Buffer(await fs.readFile(path.join(pairDir, name))));
+    }
+    expect(sharedAfter).toEqual(sharedBefore);
+    expect(await fs.readdir(sharedModelsDir)).toEqual(['ja-en']);
+
+    for (const [name, expectedHash] of originalHashes) {
+      expect(sha256Buffer(await fs.readFile(path.join(dataDir, name)))).toBe(expectedHash);
+    }
+  });
+
+  it.skipIf(!process.env.BERGAMOT_E2E_MODELS_DIR)(
+    'runs real-weights bergamot subprocess E2E using BERGAMOT_E2E_MODELS_DIR',
+    async () => {
+      const gameDir = await makeTempDir('rpgm-bergamot-real-');
+      const addonDataDir = await makeTempDir('rpgm-bergamot-real-data-');
+      await seedFixtureGame(gameDir, 'data');
+
+      const res = await runCliSubprocess([
+        'translate',
+        '--game-dir',
+        gameDir,
+        '--addon-data-dir',
+        addonDataDir,
+        '--shared-models-dir',
+        process.env.BERGAMOT_E2E_MODELS_DIR!,
+        '--provider',
+        'bergamot',
+        '--source-lang',
+        'ja',
+        '--target-lang',
+        'en',
+      ]);
+      expect(res.code).toBe(0);
+      expect(parseJsonStreamStdout(res.stdout).at(-1)!.percent).toBe(100);
     }
   );
 });
