@@ -13,9 +13,9 @@ import {
   type TranslationProvider,
 } from '../types.js';
 import {
+  buildSystemInstruction,
   DEFAULT_OPENAI_TIMEOUT_MS,
   parseOpenAiBatchContent,
-  SYSTEM_INSTRUCTION,
 } from './openai-compatible.js';
 
 export const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434/v1';
@@ -23,6 +23,7 @@ export const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434/v1';
 export interface OllamaProviderOptions extends ProviderHttpOptions {
   readonly baseUrl?: string;
   readonly model: string;
+  readonly instructions?: string;
   readonly redact?: (text: string) => string;
 }
 
@@ -37,6 +38,7 @@ export class OllamaProvider implements TranslationProvider {
   readonly normalizedBaseUrl: string;
   readonly model: string;
 
+  private readonly systemInstruction: string;
   private readonly fetchFn?: typeof fetch;
   private readonly retryPolicy: ProviderHttpOptions['retryPolicy'];
   private readonly redact: (text: string) => string;
@@ -56,6 +58,7 @@ export class OllamaProvider implements TranslationProvider {
       );
     }
     this.model = modelCheck.value;
+    this.systemInstruction = buildSystemInstruction(options.instructions);
     this.fetchFn = options.fetchFn;
     this.retryPolicy = {
       ...options.retryPolicy,
@@ -94,7 +97,7 @@ export class OllamaProvider implements TranslationProvider {
       model: this.model,
       temperature: 0,
       messages: [
-        { role: 'system', content: SYSTEM_INSTRUCTION },
+        { role: 'system', content: this.systemInstruction },
         { role: 'user', content: userPayload },
       ],
     });

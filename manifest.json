@@ -52,6 +52,13 @@
       "type": "select",
       "label": "Active Translation",
       "required": false
+    },
+    {
+      "key": "baseInstructions",
+      "type": "string",
+      "label": "Base Instructions (LLM)",
+      "description": "Optional default translation instructions injected before per-run Instructions when using Ollama or OpenAI-Compatible API (e.g. glossary, tone, honorifics).",
+      "required": false
     }
   ],
   "engineCompatibility": [
@@ -113,10 +120,16 @@
         "{{ollamaModel}}",
         "--base-url",
         "{{deeplBaseUrl}}",
+        "--base-instructions",
+        "{{baseInstructions}}",
+        "--instructions",
+        "{{instructions}}",
         "--max-line-width",
         "{{maxLineWidth}}",
         "--concurrency",
         "{{concurrency}}",
+        "--concurrency",
+        "{{ollamaConcurrency}}",
         "--shared-models-dir",
         "{{sharedModelsDir}}"
       ],
@@ -210,6 +223,17 @@
           }
         },
         {
+          "key": "instructions",
+          "type": "string",
+          "label": "Instructions (Optional)",
+          "description": "Optional per-game translation instructions for Ollama or OpenAI-Compatible API (appended after Base Instructions from Settings).",
+          "required": false,
+          "visibleWhen": {
+            "field": "provider",
+            "oneOf": ["ollama", "openai"]
+          }
+        },
+        {
           "key": "maxLineWidth",
           "type": "number",
           "label": "Max Line Width",
@@ -223,7 +247,23 @@
           "label": "Concurrency",
           "description": "Maximum concurrent translation batches (1-16).",
           "default": 3,
-          "required": false
+          "required": false,
+          "visibleWhen": {
+            "field": "provider",
+            "oneOf": ["google-gtx", "google-v2", "bergamot", "openai", "deepl"]
+          }
+        },
+        {
+          "key": "ollamaConcurrency",
+          "type": "number",
+          "label": "Concurrency",
+          "description": "Maximum concurrent translation batches for local Ollama (1-16). Keep at 1 to avoid queueing timeouts.",
+          "default": 1,
+          "required": false,
+          "visibleWhen": {
+            "field": "provider",
+            "equals": "ollama"
+          }
         }
       ]
     }

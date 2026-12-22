@@ -208,6 +208,14 @@ describe('manifest.json & registry/rpgm-pretranslator.json contract', () => {
         label: 'Active Translation',
         required: false,
       },
+      {
+        key: 'baseInstructions',
+        type: 'string',
+        label: 'Base Instructions (LLM)',
+        description:
+          'Optional default translation instructions injected before per-run Instructions when using Ollama or OpenAI-Compatible API (e.g. glossary, tone, honorifics).',
+        required: false,
+      },
     ]);
     expect(localManifest.configSchema?.[0]?.options).toBeUndefined();
     expect(localManifest.description.toLowerCase()).not.toContain('immutable');

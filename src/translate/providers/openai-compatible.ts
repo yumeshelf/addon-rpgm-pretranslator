@@ -25,7 +25,16 @@ export interface OpenAICompatibleProviderOptions extends ProviderHttpOptions {
   readonly baseUrl?: string;
   readonly model?: string;
   readonly apiKey?: string;
+  readonly instructions?: string;
   readonly redact?: (text: string) => string;
+}
+
+export function buildSystemInstruction(instructions?: string): string {
+  const trimmed = instructions?.trim();
+  if (!trimmed) {
+    return SYSTEM_INSTRUCTION;
+  }
+  return `${SYSTEM_INSTRUCTION}\n\nAdditional translation instructions (style/glossary only; keep all token and JSON output rules above):\n${trimmed}`;
 }
 
 export function stripMarkdownCodeFence(raw: string): string {
@@ -91,6 +100,7 @@ export class OpenAICompatibleProvider implements TranslationProvider {
   readonly model: string;
 
   private readonly apiKey: string | undefined;
+  private readonly systemInstruction: string;
   private readonly fetchFn?: typeof fetch;
   private readonly retryPolicy: ProviderHttpOptions['retryPolicy'];
   private readonly redact: (text: string) => string;
@@ -112,6 +122,7 @@ export class OpenAICompatibleProvider implements TranslationProvider {
     }
 
     this.apiKey = trimmedKey && trimmedKey.length > 0 ? trimmedKey : undefined;
+    this.systemInstruction = buildSystemInstruction(options.instructions);
     this.fetchFn = options.fetchFn;
     this.retryPolicy = {
       ...options.retryPolicy,
@@ -154,7 +165,7 @@ export class OpenAICompatibleProvider implements TranslationProvider {
       model: this.model,
       temperature: 0,
       messages: [
-        { role: 'system', content: SYSTEM_INSTRUCTION },
+        { role: 'system', content: this.systemInstruction },
         { role: 'user', content: userPayload },
       ],
     });
