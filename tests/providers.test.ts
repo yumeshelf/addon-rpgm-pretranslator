@@ -1013,8 +1013,8 @@ describe('SSRF endpoint guard, loopback predicate, and secret redactor', () => {
     expect(redact(benign)).toBe(benign);
   });
 
-  it('validates and forwards sourceLang across all 3 providers with OPENAI_PROMPT_VERSION v2', async () => {
-    expect(OPENAI_PROMPT_VERSION).toBe('v2');
+  it('validates and forwards sourceLang across all 3 providers with OPENAI_PROMPT_VERSION v3', async () => {
+    expect(OPENAI_PROMPT_VERSION).toBe('v3');
     const hashV1 = computeModelHash({
       provider: 'openai',
       normalizedBaseUrl: DEFAULT_OPENAI_BASE_URL,

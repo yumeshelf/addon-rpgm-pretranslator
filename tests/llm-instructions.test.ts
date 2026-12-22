@@ -57,8 +57,9 @@ describe('LLM two-tier instructions', () => {
     }
   });
 
-  it('sends composed system instruction in OpenAI and Ollama request bodies', async () => {
+  it('sends composed system instruction and user-scoped glossary in OpenAI and Ollama request bodies', async () => {
     let openaiSystem = '';
+    let openaiUser = '';
     const openai = new OpenAICompatibleProvider({
       baseUrl: 'http://127.0.0.1:1234/v1',
       model: 'local',
@@ -68,17 +69,22 @@ describe('LLM two-tier instructions', () => {
           messages: Array<{ role: string; content: string }>;
         };
         openaiSystem = parsed.messages[0]?.content ?? '';
+        openaiUser = parsed.messages[1]?.content ?? '';
         return new Response(
           JSON.stringify({ choices: [{ message: { content: '{"items":[{"id":0,"text":"Hi"}]}' } }] }),
           { status: 200 }
         );
       },
     });
-    await openai.translateBatch(['こんにちは'], { targetLang: 'en' });
+    expect(openai.supportsGlossary).toBe(true);
+    await openai.translateBatch(['こんにちは'], { targetLang: 'en', glossary: { リン: 'Rin' } });
     expect(openaiSystem).toContain(SYSTEM_INSTRUCTION);
     expect(openaiSystem).toContain('Base\n\nPer-game');
+    expect(openaiSystem).not.toContain('リン');
+    expect(JSON.parse(openaiUser)).toMatchObject({ glossary: { リン: 'Rin' } });
 
     let ollamaSystem = '';
+    let ollamaUser = '';
     const ollama = new OllamaProvider({
       baseUrl: 'http://127.0.0.1:11434/v1',
       model: 'gemma4:12b',
@@ -88,15 +94,26 @@ describe('LLM two-tier instructions', () => {
           messages: Array<{ role: string; content: string }>;
         };
         ollamaSystem = parsed.messages[0]?.content ?? '';
+        ollamaUser = parsed.messages[1]?.content ?? '';
         return new Response(
           JSON.stringify({ choices: [{ message: { content: '{"items":[{"id":0,"text":"Hi"}]}' } }] }),
           { status: 200 }
         );
       },
     });
-    await ollama.translateBatch(['こんにちは'], { targetLang: 'en' });
+    expect(ollama.supportsGlossary).toBe(true);
+    await ollama.translateBatch(['こんにちは'], { targetLang: 'en', glossary: { リン: 'Rin' } });
     expect(ollamaSystem).toContain(SYSTEM_INSTRUCTION);
     expect(ollamaSystem).toContain('Base\n\nPer-game');
+    expect(ollamaSystem).not.toContain('リン');
+    expect(JSON.parse(ollamaUser)).toMatchObject({ glossary: { リン: 'Rin' } });
+  });
+
+  it('includes v3 glossary, bracket, and override rules in SYSTEM_INSTRUCTION', () => {
+    expect(SYSTEM_INSTRUCTION).toContain('prompt v3');
+    expect(SYSTEM_INSTRUCTION).toContain('brackets');
+    expect(SYSTEM_INSTRUCTION).toContain('glossary');
+    expect(SYSTEM_INSTRUCTION).toContain('override glossary on conflict');
   });
 
   it('changes translation cache hash when instructions change', () => {
@@ -105,14 +122,14 @@ describe('LLM two-tier instructions', () => {
       normalizedBaseUrl: 'http://127.0.0.1:11434/v1',
       modelId: 'gemma4:12b',
     };
-    const hDefault = computeModelHash({ ...base, promptVersion: 'v2' });
+    const hDefault = computeModelHash({ ...base, promptVersion: 'v3' });
     const hA = computeModelHash({
       ...base,
-      promptVersion: `v2:${sha256Hex('A').slice(0, 12)}`,
+      promptVersion: `v3:${sha256Hex('A').slice(0, 12)}`,
     });
     const hB = computeModelHash({
       ...base,
-      promptVersion: `v2:${sha256Hex('B').slice(0, 12)}`,
+      promptVersion: `v3:${sha256Hex('B').slice(0, 12)}`,
     });
     expect(hA).not.toBe(hDefault);
     expect(hB).not.toBe(hA);

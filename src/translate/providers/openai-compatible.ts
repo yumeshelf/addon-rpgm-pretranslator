@@ -8,17 +8,18 @@ import {
   type TranslationProvider,
 } from '../types.js';
 
-export const OPENAI_PROMPT_VERSION = 'v2';
+export const OPENAI_PROMPT_VERSION = 'v3';
 export const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1';
 export const DEFAULT_OPENAI_MODEL = 'gpt-4o-mini';
 
 export const DEFAULT_OPENAI_TIMEOUT_MS = 90_000;
 
 export const SYSTEM_INSTRUCTION = [
-  `RPG Maker MV/MZ translator (prompt ${OPENAI_PROMPT_VERSION}).`,
-  'Translate every item in the user JSON payload into the requested targetLang.',
-  'Preserve every placeholder token (such as ⟦T0⟧, ⟦S0⟧) verbatim and do not add new control codes.',
-  'Respond ONLY with a valid JSON object matching {"items":[{"id":0,"text":"..."}]} with exact 1-to-1 id parity.',
+  `Translate RPG Maker MV/MZ strings (prompt ${OPENAI_PROMPT_VERSION}) from sourceLang (or detected language) into targetLang.`,
+  'Preserve placeholder tokens (e.g. ⟦T0⟧, ⟦S0⟧), brackets, newlines, and numeric values verbatim; NEVER add new control codes.',
+  'If glossary is provided, use its exact target spellings and terms consistently (additional translation instructions override glossary on conflict).',
+  'Infer omitted subjects from surrounding items, translate idioms and abbreviated dates/labels by meaning rather than literally, and preserve mature/explicit tone without softening or censoring.',
+  'Respond ONLY with valid JSON {"items":[{"id":0,"text":"..."}]} with exact 1-to-1 id parity.',
 ].join(' ');
 
 export interface OpenAICompatibleProviderOptions extends ProviderHttpOptions {
@@ -96,6 +97,7 @@ export class OpenAICompatibleProvider implements TranslationProvider {
   readonly id = 'openai' as const;
   readonly maxItemsPerBatch = 25;
   readonly maxCharsPerBatch = 3_500;
+  readonly supportsGlossary = true;
   readonly normalizedBaseUrl: string;
   readonly model: string;
 
@@ -137,6 +139,7 @@ export class OpenAICompatibleProvider implements TranslationProvider {
     options: {
       readonly targetLang: string;
       readonly sourceLang?: string;
+      readonly glossary?: Readonly<Record<string, string>>;
       readonly signal?: AbortSignal;
     }
   ): Promise<ProviderBatchResult> {
@@ -158,6 +161,9 @@ export class OpenAICompatibleProvider implements TranslationProvider {
     };
     if (safeSourceLang !== 'auto') {
       userPayloadObj['sourceLang'] = safeSourceLang;
+    }
+    if (options.glossary !== undefined && Object.keys(options.glossary).length > 0) {
+      userPayloadObj['glossary'] = options.glossary;
     }
     const userPayload = JSON.stringify(userPayloadObj);
 
