@@ -73,7 +73,7 @@
       "runtime": "node",
       "entryPoint": "dist/cli.mjs",
       "downloadUrl": "https://github.com/yumeshelf/addon-rpgm-pretranslator/releases/download/v2.1.0/rpgm-pretranslator-v2.1.0.zip",
-      "sha256": "0bf171abac1abc6752bd48d221dce9e8ec442cab34f6195236d4b94413ea8b25"
+      "sha256": "3600ed1449c93679a8f7dafc4ec0a982f1011bc38643c9be698565dc1efd20e6"
     }
   ],
   "credentialsSchema": [
@@ -130,6 +130,8 @@
         "{{maxLineWidth}}",
         "--concurrency",
         "{{concurrency}}",
+        "--concurrency",
+        "{{ollamaConcurrency}}",
         "--shared-models-dir",
         "{{sharedModelsDir}}"
       ],
@@ -247,7 +249,23 @@
           "label": "Concurrency",
           "description": "Maximum concurrent translation batches (1-16).",
           "default": 3,
-          "required": false
+          "required": false,
+          "visibleWhen": {
+            "field": "provider",
+            "oneOf": ["google-gtx", "google-v2", "bergamot", "openai", "deepl"]
+          }
+        },
+        {
+          "key": "ollamaConcurrency",
+          "type": "number",
+          "label": "Concurrency",
+          "description": "Maximum concurrent translation batches for local Ollama (1-16). Keep at 1 to avoid queueing timeouts.",
+          "default": 1,
+          "required": false,
+          "visibleWhen": {
+            "field": "provider",
+            "equals": "ollama"
+          }
         }
       ]
     }

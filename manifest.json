@@ -128,6 +128,8 @@
         "{{maxLineWidth}}",
         "--concurrency",
         "{{concurrency}}",
+        "--concurrency",
+        "{{ollamaConcurrency}}",
         "--shared-models-dir",
         "{{sharedModelsDir}}"
       ],
@@ -245,7 +247,23 @@
           "label": "Concurrency",
           "description": "Maximum concurrent translation batches (1-16).",
           "default": 3,
-          "required": false
+          "required": false,
+          "visibleWhen": {
+            "field": "provider",
+            "oneOf": ["google-gtx", "google-v2", "bergamot", "openai", "deepl"]
+          }
+        },
+        {
+          "key": "ollamaConcurrency",
+          "type": "number",
+          "label": "Concurrency",
+          "description": "Maximum concurrent translation batches for local Ollama (1-16). Keep at 1 to avoid queueing timeouts.",
+          "default": 1,
+          "required": false,
+          "visibleWhen": {
+            "field": "provider",
+            "equals": "ollama"
+          }
         }
       ]
     }
