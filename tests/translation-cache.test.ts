@@ -4,6 +4,10 @@ import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { writeFileAtomic } from '../src/storage/atomic-fs.js';
 import {
+  computeBergamotModelDigest,
+  type BergamotModelManifestEntry,
+} from '../src/storage/bergamot-manifest.js';
+import {
   clearCache,
   computeModelHash,
   TranslationCache,
@@ -561,5 +565,139 @@ describe('TranslationCache throttling, single-snapshot non-reentry, rollback, an
     await expect(
       clearCache(path.join(base, 'does-not-exist'), { scope: 'all' })
     ).resolves.toBeUndefined();
+  });
+});
+
+describe('Bergamot TranslationCache key isolation and computeBergamotModelDigest', () => {
+  const sampleJaEn: BergamotModelManifestEntry = {
+    pairId: 'ja-en',
+    from: 'ja',
+    to: 'en',
+    version: 'v1',
+    license: 'MPL-2.0',
+    totalBytes: 2,
+    artifacts: [
+      {
+        role: 'vocab',
+        filename: 'vocab.jaen.spm.gz',
+        url: 'https://storage.googleapis.com/example/vocab.jaen.spm.gz',
+        bytes: 1,
+        sha256: 'b'.repeat(64),
+      },
+      {
+        role: 'model',
+        filename: 'model.jaen.bin.gz',
+        url: 'https://storage.googleapis.com/example/model.jaen.bin.gz',
+        bytes: 1,
+        sha256: 'a'.repeat(64),
+      },
+    ],
+  };
+
+  const sampleEnVi: BergamotModelManifestEntry = {
+    pairId: 'en-vi',
+    from: 'en',
+    to: 'vi',
+    version: 'v1',
+    license: 'MPL-2.0',
+    totalBytes: 2,
+    artifacts: [
+      {
+        role: 'model',
+        filename: 'model.envi.bin.gz',
+        url: 'https://storage.googleapis.com/example/model.envi.bin.gz',
+        bytes: 1,
+        sha256: 'c'.repeat(64),
+      },
+      {
+        role: 'vocab',
+        filename: 'vocab.envi.spm.gz',
+        url: 'https://storage.googleapis.com/example/vocab.envi.spm.gz',
+        bytes: 1,
+        sha256: 'd'.repeat(64),
+      },
+    ],
+  };
+
+  it('throws RangeError for empty manifest entries and sorts artifacts deterministically', () => {
+    expect(() => computeBergamotModelDigest([])).toThrow(RangeError);
+    const reversed: BergamotModelManifestEntry = {
+      ...sampleJaEn,
+      artifacts: [...sampleJaEn.artifacts].reverse(),
+    };
+    const digestA = computeBergamotModelDigest([sampleJaEn]);
+    const digestB = computeBergamotModelDigest([reversed]);
+    expect(digestA).toBe(digestB);
+    expect(digestA).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it('isolates routeKey, artifact sha256 changes, and validates inputs with a concrete hex literal', async () => {
+    const addonDataDir = await makeTempDir('rpgm-cache-bergamot-');
+    const gameDir = await makeTempDir('rpgm-game-bergamot-');
+
+    const digestDirect = computeBergamotModelDigest([sampleJaEn]);
+    const digestPivot = computeBergamotModelDigest([sampleJaEn, sampleEnVi]);
+    const tamperedJaEn: BergamotModelManifestEntry = {
+      ...sampleJaEn,
+      artifacts: [
+        sampleJaEn.artifacts[0],
+        { ...sampleJaEn.artifacts[1], sha256: 'e'.repeat(64) },
+      ],
+    };
+    const digestTampered = computeBergamotModelDigest([tamperedJaEn]);
+
+    const hashDirect = computeModelHash({
+      provider: 'bergamot',
+      routeKey: 'ja-en',
+      modelDigest: digestDirect,
+    });
+    const hashPivot = computeModelHash({
+      provider: 'bergamot',
+      routeKey: 'ja-en>en-vi',
+      modelDigest: digestPivot,
+    });
+    const hashTampered = computeModelHash({
+      provider: 'bergamot',
+      routeKey: 'ja-en',
+      modelDigest: digestTampered,
+    });
+
+    expect(hashDirect).toMatch(/^[a-f0-9]{12}$/);
+    expect(hashDirect).not.toBe(hashPivot);
+    expect(hashDirect).not.toBe(hashTampered);
+
+    // Concrete pre-calculated literal for sha256('ja-en|' + 'a'.repeat(64)).slice(0, 12)
+    expect(
+      computeModelHash({
+        provider: 'bergamot',
+        routeKey: 'ja-en',
+        modelDigest: 'a'.repeat(64),
+      })
+    ).toBe('8c2d6ce802d1');
+
+    expect(() =>
+      computeModelHash({ provider: 'bergamot', routeKey: '', modelDigest: 'a'.repeat(64) })
+    ).toThrow(RangeError);
+    expect(() =>
+      computeModelHash({ provider: 'bergamot', routeKey: 'ja-en', modelDigest: 'NOT-HEX' })
+    ).toThrow(RangeError);
+
+    const cacheBergamot = new TranslationCache({
+      addonDataDir,
+      gameDir,
+      targetLang: 'en',
+      sourceLang: 'ja',
+      keyInput: { provider: 'bergamot', routeKey: 'ja-en', modelDigest: digestDirect },
+    });
+    expect(path.basename(cacheBergamot.cachePath)).toMatch(/^bergamot-[a-f0-9]{12}-en\.src-ja\.json$/);
+    expect(cacheBergamot.cachePath).not.toBe(
+      new TranslationCache({
+        addonDataDir,
+        gameDir,
+        targetLang: 'en',
+        sourceLang: 'ja',
+        keyInput: { provider: 'google-gtx' },
+      }).cachePath
+    );
   });
 });

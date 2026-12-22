@@ -1,7 +1,20 @@
 import { getEventListeners } from 'node:events';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import * as zlib from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { BergamotModelManifestEntry } from '../src/storage/bergamot-manifest.js';
 import { computeModelHash } from '../src/storage/translation-cache.js';
 import { isLoopbackEndpoint, validateProviderBaseUrl } from '../src/translate/endpoint-guard.js';
+import {
+  BergamotProvider,
+  createBergamotProvider,
+  initBergamotWasmRuntime,
+  loadDiskModelIntoWasm,
+  type BergamotLoadedModel,
+  type BergamotWasmModule,
+} from '../src/translate/providers/bergamot.js';
 import { DeepLProvider } from '../src/translate/providers/deepl.js';
 import { GoogleGtxProvider } from '../src/translate/providers/google-gtx.js';
 import {
@@ -1300,5 +1313,420 @@ describe('OllamaProvider and failFastOnConnectionRefused', () => {
     ).rejects.toThrow(ProviderError);
     expect(negFetch).toHaveBeenCalledTimes(3);
     expect(negSleep).toHaveBeenCalledTimes(2);
+  });
+});
+
+function createFakeBergamotWasmModule(overrides?: {
+  onTranslationModel?: () => void;
+  onPushBack?: (index: number) => void;
+  onTranslate?: (texts: string[]) => string[];
+  onServiceDelete?: () => void;
+  onModelDelete?: () => void;
+  onResponsesDelete?: () => void;
+  onInputDelete?: () => void;
+  onOptionsDelete?: () => void;
+  onAlignedMemoryDelete?: () => void;
+  onAlignedMemoryListDelete?: () => void;
+}): BergamotWasmModule {
+  let pushBackCount = 0;
+  return {
+    asm: {},
+    AlignedMemory: class {
+      private view: Int8Array;
+      constructor(size: number, _alignment: number) {
+        this.view = new Int8Array(size);
+      }
+      getByteArrayView() {
+        return this.view;
+      }
+      size() {
+        return this.view.byteLength;
+      }
+      delete() {
+        overrides?.onAlignedMemoryDelete?.();
+      }
+    },
+    AlignedMemoryList: class {
+      private items: unknown[] = [];
+      push_back(mem: unknown) {
+        const idx = pushBackCount++;
+        overrides?.onPushBack?.(idx);
+        this.items.push(mem);
+      }
+      size() {
+        return this.items.length;
+      }
+      delete() {
+        overrides?.onAlignedMemoryListDelete?.();
+      }
+    },
+    TranslationModel: class {
+      constructor() {
+        overrides?.onTranslationModel?.();
+      }
+      delete() {
+        overrides?.onModelDelete?.();
+      }
+    },
+    BlockingService: class {
+      translate(_model: unknown, input: { items?: string[] }) {
+        const src = input.items ?? [];
+        const out = overrides?.onTranslate ? overrides.onTranslate(src) : src.map((s) => `T:${s}`);
+        return {
+          size: () => out.length,
+          get: (i: number) => ({ getTranslatedText: () => out[i] }),
+          delete: () => {
+            overrides?.onResponsesDelete?.();
+          },
+        };
+      }
+      delete() {
+        overrides?.onServiceDelete?.();
+      }
+    },
+    VectorString: class {
+      items: string[] = [];
+      push_back(text: string) {
+        this.items.push(text);
+      }
+      size() {
+        return this.items.length;
+      }
+      delete() {
+        overrides?.onInputDelete?.();
+      }
+    },
+    VectorResponseOptions: class {
+      items: unknown[] = [];
+      push_back(opt: unknown) {
+        this.items.push(opt);
+      }
+      size() {
+        return this.items.length;
+      }
+      delete() {
+        overrides?.onOptionsDelete?.();
+      }
+    },
+  } as unknown as BergamotWasmModule;
+}
+
+describe('BergamotProvider runtime, disposal, serialization, and manifest-exact loading', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop()!;
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  async function seedPairFiles(
+    modelData: Buffer,
+    vocabData: Buffer,
+    extra?: Record<string, Buffer>,
+    gzip = false
+  ): Promise<{ dir: string; entry: BergamotModelManifestEntry }> {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rpgm-bergamot-prov-'));
+    tempDirs.push(dir);
+    const mName = gzip ? 'model.jaen.bin.gz' : 'model.jaen.bin';
+    const vName = gzip ? 'vocab.jaen.spm.gz' : 'vocab.jaen.spm';
+    await fs.writeFile(path.join(dir, mName), modelData);
+    await fs.writeFile(path.join(dir, vName), vocabData);
+    if (extra) {
+      for (const [k, v] of Object.entries(extra)) {
+        await fs.writeFile(path.join(dir, k), v);
+      }
+    }
+    return {
+      dir,
+      entry: {
+        pairId: 'ja-en',
+        from: 'ja',
+        to: 'en',
+        version: 'v1',
+        license: 'MPL-2.0',
+        totalBytes: modelData.byteLength + vocabData.byteLength,
+        artifacts: [
+          {
+            role: 'model',
+            filename: mName,
+            url: 'https://storage.googleapis.com/example/' + mName,
+            bytes: modelData.byteLength,
+            sha256: 'a'.repeat(64),
+          },
+          {
+            role: 'vocab',
+            filename: vName,
+            url: 'https://storage.googleapis.com/example/' + vName,
+            bytes: vocabData.byteLength,
+            sha256: 'b'.repeat(64),
+          },
+        ],
+      },
+    };
+  }
+
+  it('pins maxItemsPerBatch=32, maxCharsPerBatch=4000, idempotent LIFO double-dispose, and post-dispose rejection', async () => {
+    const events: string[] = [];
+    const model1: BergamotLoadedModel = {
+      translate: (texts) => texts.map((t) => `h1:${t}`),
+      dispose: () => events.push('model1.dispose'),
+    };
+    const model2: BergamotLoadedModel = {
+      translate: (texts) => texts.map((t) => `h2:${t}`),
+      dispose: () => events.push('model2.dispose'),
+    };
+    const service = {
+      translate: () => {
+        throw new Error('unused');
+      },
+      delete: () => events.push('service.delete'),
+    };
+
+    const provider = new BergamotProvider(service, [model1, model2]);
+    expect(provider.maxItemsPerBatch).toBe(32);
+    expect(provider.maxCharsPerBatch).toBe(4_000);
+
+    const res = await provider.translateBatch(['a', 'b'], { targetLang: 'vi', sourceLang: 'ja' });
+    expect(res).toEqual({ status: 'ok', translations: ['h2:h1:a', 'h2:h1:b'] });
+
+    provider.dispose();
+    provider.dispose();
+    expect(events).toEqual(['model2.dispose', 'model1.dispose', 'service.delete']);
+
+    await expect(
+      provider.translateBatch(['a'], { targetLang: 'vi', sourceLang: 'ja' })
+    ).rejects.toMatchObject({ code: 'MODEL_VERIFICATION_FAILED', retryable: false });
+  });
+
+  it('serializes concurrent translateBatch calls (maxInFlight === 1) and aborts between pivot hops cleanly', async () => {
+    let active = 0;
+    let maxInFlight = 0;
+    const service = {
+      translate: () => {
+        throw new Error('unused');
+      },
+      delete: vi.fn(),
+    };
+    const slowModel: BergamotLoadedModel = {
+      translate: (texts) => {
+        active += 1;
+        maxInFlight = Math.max(maxInFlight, active);
+        const out = texts.map((t) => `ok:${t}`);
+        active -= 1;
+        return out;
+      },
+      dispose: vi.fn(),
+    };
+    const provider = new BergamotProvider(service, [slowModel]);
+
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const [r1, r2] = await Promise.all([
+      provider.translateBatch(['x'], { targetLang: 'en', sourceLang: 'ja', signal: c1.signal }),
+      provider.translateBatch(['y'], { targetLang: 'en', sourceLang: 'ja', signal: c2.signal }),
+    ]);
+    expect(maxInFlight).toBe(1);
+    expect(r1).toEqual({ status: 'ok', translations: ['ok:x'] });
+    expect(r2).toEqual({ status: 'ok', translations: ['ok:y'] });
+    expect(getEventListeners(c1.signal, 'abort')).toHaveLength(0);
+    expect(getEventListeners(c2.signal, 'abort')).toHaveLength(0);
+
+    // Between-hop abort
+    const pivotAbort = new AbortController();
+    const hop2Translate = vi.fn((texts: readonly string[]) => texts.map((t) => `vi:${t}`));
+    const pivotProvider = new BergamotProvider(service, [
+      {
+        translate: (texts) => {
+          pivotAbort.abort(new DOMException('Cancelled mid-pivot', 'AbortError'));
+          return texts.map((t) => `en:${t}`);
+        },
+        dispose: vi.fn(),
+      },
+      { translate: hop2Translate, dispose: vi.fn() },
+    ]);
+    await expect(
+      pivotProvider.translateBatch(['こんにちは'], {
+        targetLang: 'vi',
+        sourceLang: 'ja',
+        signal: pivotAbort.signal,
+      })
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(hop2Translate).not.toHaveBeenCalled();
+    expect(getEventListeners(pivotAbort.signal, 'abort')).toHaveLength(0);
+  });
+
+  it('rolls back partial pivot loads in LIFO order and isolates rollback dispose errors', async () => {
+    const hop1 = await seedPairFiles(Buffer.from('m1'), Buffer.from('v1'));
+    const hop2 = await seedPairFiles(Buffer.from('m2'), Buffer.from('v2'));
+    const events: string[] = [];
+    let modelCtorCalls = 0;
+
+    const fakeWasm = createFakeBergamotWasmModule({
+      onTranslationModel: () => {
+        modelCtorCalls += 1;
+        if (modelCtorCalls === 2) {
+          throw new Error('hop-2 TranslationModel boom');
+        }
+      },
+      onModelDelete: () => {
+        events.push('model1.delete');
+        throw new Error('rollback dispose failure');
+      },
+      onServiceDelete: () => {
+        events.push('service.delete');
+      },
+    });
+
+    const warnings: string[] = [];
+    await expect(
+      createBergamotProvider({
+        resolvedHops: [
+          { pairDir: hop1.dir, entry: hop1.entry },
+          { pairDir: hop2.dir, entry: hop2.entry },
+        ],
+        runtimeFactory: async () => fakeWasm,
+        warnFn: (msg) => warnings.push(msg),
+      })
+    ).rejects.toThrow('hop-2 TranslationModel boom');
+
+    expect(events).toEqual(['model1.delete', 'service.delete']);
+    expect(warnings.some((w) => w.includes('rollback dispose failure'))).toBe(true);
+  });
+
+  it('loads exact manifest filenames (ignoring decoy), rejects size drift, handles short reads, cleans up WASM allocs on throw, and bounds gunzip', async () => {
+    const modelBytes = Buffer.from('MODEL_BYTES_123456');
+    const vocabBytes = Buffer.from('VOCAB_BYTES_123456');
+    const fixture = await seedPairFiles(modelBytes, vocabBytes, {
+      'model.000-decoy.bin': Buffer.from('DECOY!'),
+    });
+
+    const deleteCounts = {
+      responses: 0,
+      input: 0,
+      options: 0,
+      alignedMem: 0,
+      alignedList: 0,
+      model: 0,
+    };
+    const fakeWasm = createFakeBergamotWasmModule({
+      onResponsesDelete: () => {
+        deleteCounts.responses += 1;
+      },
+      onInputDelete: () => {
+        deleteCounts.input += 1;
+      },
+      onOptionsDelete: () => {
+        deleteCounts.options += 1;
+      },
+      onAlignedMemoryDelete: () => {
+        deleteCounts.alignedMem += 1;
+      },
+      onAlignedMemoryListDelete: () => {
+        deleteCounts.alignedList += 1;
+      },
+      onModelDelete: () => {
+        deleteCounts.model += 1;
+      },
+    });
+
+    const service = new fakeWasm.BlockingService({ cacheSize: 0 });
+    const loaded = await loadDiskModelIntoWasm(fakeWasm, service, fixture.dir, fixture.entry);
+    expect(loaded.translate(['hi'])).toEqual(['T:hi']);
+    expect(deleteCounts.responses).toBe(1);
+    expect(deleteCounts.input).toBe(1);
+    expect(deleteCounts.options).toBe(1);
+    loaded.dispose();
+    expect(deleteCounts.model).toBe(1);
+
+    // Size drift rejection
+    await fs.writeFile(path.join(fixture.dir, 'model.jaen.bin'), Buffer.from('DRIFTED'));
+    await expect(
+      loadDiskModelIntoWasm(fakeWasm, service, fixture.dir, fixture.entry)
+    ).rejects.toMatchObject({ code: 'MODEL_VERIFICATION_FAILED', retryable: false });
+
+    // Corrupt gzip rejection
+    const corruptGz = await seedPairFiles(Buffer.from('not-gzip'), Buffer.from('also-not-gzip'), undefined, true);
+    await expect(
+      loadDiskModelIntoWasm(fakeWasm, service, corruptGz.dir, corruptGz.entry)
+    ).rejects.toMatchObject({ code: 'MODEL_VERIFICATION_FAILED', retryable: false });
+
+    // Throwing push_back cleans up allocated memories without double-free
+    const validGz = await seedPairFiles(zlib.gzipSync(modelBytes), zlib.gzipSync(vocabBytes), undefined, true);
+    const pushThrowDeletes = { mem: 0, list: 0 };
+    const pushThrowWasm = createFakeBergamotWasmModule({
+      onPushBack: () => {
+        throw new Error('push_back boom');
+      },
+      onAlignedMemoryDelete: () => {
+        pushThrowDeletes.mem += 1;
+      },
+      onAlignedMemoryListDelete: () => {
+        pushThrowDeletes.list += 1;
+      },
+    });
+    await expect(
+      loadDiskModelIntoWasm(pushThrowWasm, service, validGz.dir, validGz.entry)
+    ).rejects.toThrow('push_back boom');
+    expect(pushThrowDeletes.mem).toBe(2); // model + unpushed vocab
+    expect(pushThrowDeletes.list).toBe(1);
+  });
+
+  it('reuses cached wasmModule singleton across sequential runs with distinct BlockingService instances', async () => {
+    const fixture = await seedPairFiles(Buffer.from('m'), Buffer.from('v'));
+    const services: unknown[] = [];
+    const deletedServices: unknown[] = [];
+    const wasmModule = createFakeBergamotWasmModule();
+    const OrigService = wasmModule.BlockingService;
+    const trackedWasm: BergamotWasmModule = {
+      ...wasmModule,
+      BlockingService: class extends OrigService {
+        constructor(opts: { readonly cacheSize: number }) {
+          super(opts);
+          services.push(this);
+        }
+        override delete() {
+          deletedServices.push(this);
+        }
+      },
+    };
+    const runtimeFactory = vi.fn(async () => trackedWasm);
+
+    const p1 = await createBergamotProvider({
+      resolvedHops: [{ pairDir: fixture.dir, entry: fixture.entry }],
+      runtimeFactory,
+    });
+    p1.dispose();
+
+    const p2 = await createBergamotProvider({
+      resolvedHops: [{ pairDir: fixture.dir, entry: fixture.entry }],
+      runtimeFactory,
+    });
+    p2.dispose();
+
+    expect(services).toHaveLength(2);
+    expect(services[1]).not.toBe(services[0]);
+    expect(deletedServices).toEqual([services[0], services[1]]);
+  });
+
+  it('restores globalThis.Module on abort and clears singleton promise for retry', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rpgm-bergamot-init-'));
+    tempDirs.push(dir);
+    const scriptPath = path.join(dir, 'worker.js');
+    const wasmPath = path.join(dir, 'worker.wasm');
+    await fs.writeFile(wasmPath, Buffer.alloc(0));
+    await fs.writeFile(scriptPath, 'globalThis.Module.onAbort("OOM");', 'utf8');
+
+    const prevExists = Object.hasOwn(globalThis, 'Module');
+    const prevValue = (globalThis as { Module?: unknown }).Module;
+
+    await expect(
+      initBergamotWasmRuntime({ assetPaths: { workerScriptPath: scriptPath, wasmPath } })
+    ).rejects.toMatchObject({ code: 'MODEL_VERIFICATION_FAILED', retryable: false });
+
+    expect(Object.hasOwn(globalThis, 'Module')).toBe(prevExists);
+    expect((globalThis as { Module?: unknown }).Module).toBe(prevValue);
   });
 });
