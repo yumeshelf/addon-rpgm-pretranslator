@@ -2,7 +2,12 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { runTranslateAction } from './actions.js';
-import { CliUsageError, parseCliArgs, type CliVerbosity } from './cli-args.js';
+import {
+  CliUsageError,
+  collectProviderSecrets,
+  parseCliArgs,
+  type CliVerbosity,
+} from './cli-args.js';
 import { createProgressReporter } from './progress.js';
 import { createSecretRedactor } from './utils/secret-redactor.js';
 
@@ -15,6 +20,7 @@ export interface FatalCrashHandlerDeps {
 
 const MAX_STDERR_SUMMARY_CHARS = 1_500;
 const MAX_CAUSE_DEPTH = 8;
+const MAX_AGGREGATE_ERRORS = 4;
 
 function collapseNewlines(text: string): string {
   return text.replace(/[\r\n]+/g, ' ').trim();
@@ -30,11 +36,50 @@ function extractErrorCode(err: unknown): string | undefined {
   return undefined;
 }
 
-function formatSingleErrorNode(err: unknown): string {
+function formatSingleErrorNode(
+  err: unknown,
+  visited: Set<unknown>,
+  depth: number
+): string {
+  if (err instanceof AggregateError) {
+    const code = extractErrorCode(err);
+    const msg = collapseNewlines(err.message);
+    const innerParts: string[] = [];
+    if (depth >= MAX_CAUSE_DEPTH && err.errors.length > 0) {
+      innerParts.push('[Truncated]');
+    } else {
+      const slice = err.errors.slice(0, MAX_AGGREGATE_ERRORS);
+      for (const item of slice) {
+        if (visited.has(item)) {
+          innerParts.push('[Circular]');
+          continue;
+        }
+        if (typeof item === 'object' && item !== null) {
+          visited.add(item);
+        }
+        innerParts.push(formatSingleErrorNode(item, visited, depth + 1));
+      }
+      if (err.errors.length > MAX_AGGREGATE_ERRORS) {
+        innerParts.push(`... +${err.errors.length - MAX_AGGREGATE_ERRORS} more`);
+      }
+    }
+    const baseLabel = msg.length > 0 ? msg : innerParts.length > 0 ? '' : err.name || 'AggregateError';
+    const joinedInner = innerParts.length > 0 ? `[${innerParts.join('; ')}]` : '';
+    const combined = baseLabel && joinedInner ? `${baseLabel} ${joinedInner}` : baseLabel || joinedInner;
+    return code ? `[${code}] ${combined}` : combined;
+  }
   if (err instanceof Error) {
     const code = extractErrorCode(err);
     const msg = collapseNewlines(err.message);
     return code ? `[${code}] ${msg}` : msg;
+  }
+  const code = extractErrorCode(err);
+  if (code) {
+    const msg =
+      typeof err === 'object' && err !== null && 'message' in err && typeof err.message === 'string'
+        ? collapseNewlines(err.message)
+        : '';
+    return msg ? `[${code}] ${msg}` : `[${code}]`;
   }
   return collapseNewlines(String(err));
 }
@@ -42,10 +87,15 @@ function formatSingleErrorNode(err: unknown): string {
 function formatConciseSummaryLine(err: unknown, redact: (text: string) => string): string {
   const visited = new Set<unknown>();
   const rootCode = extractErrorCode(err);
-  const rootMsg = err instanceof Error ? collapseNewlines(err.message) : collapseNewlines(String(err));
-  const prefix = rootCode ? `Error [${rootCode}]: ` : 'Error: ';
-
   visited.add(err);
+  const rootMsg =
+    err instanceof AggregateError
+      ? formatSingleErrorNode(err, visited, 0)
+      : err instanceof Error
+        ? collapseNewlines(err.message)
+        : collapseNewlines(String(err));
+  const prefix = rootCode && !(err instanceof AggregateError) ? `Error [${rootCode}]: ` : 'Error: ';
+
   const causes: string[] = [];
   let current: unknown = err instanceof Error ? err.cause : undefined;
   let depth = 0;
@@ -60,7 +110,7 @@ function formatConciseSummaryLine(err: unknown, redact: (text: string) => string
       break;
     }
     visited.add(current);
-    causes.push(formatSingleErrorNode(current));
+    causes.push(formatSingleErrorNode(current, visited, depth + 1));
     depth += 1;
     current = current instanceof Error ? current.cause : undefined;
   }
@@ -164,12 +214,7 @@ async function runMain(
     setVerbosity(command.verbosity);
 
     // Merge/extend (never overwrite) pre-parse secrets and sensitive paths
-    const mergedSecrets = [...baseSecrets];
-    if (command.providerConfig.provider === 'openai' && command.providerConfig.apiKey) {
-      mergedSecrets.push(command.providerConfig.apiKey);
-    } else if (command.providerConfig.provider === 'deepl') {
-      mergedSecrets.push(command.providerConfig.apiKey);
-    }
+    const mergedSecrets = [...baseSecrets, ...collectProviderSecrets(command.providerConfig)];
 
     const mergedPaths = [...basePaths, command.addonDataDir, command.gameDir];
 

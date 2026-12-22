@@ -2,7 +2,7 @@ import type { Stats } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import type { TranslateCommand } from './cli-args.js';
+import { collectProviderSecrets, type TranslateCommand } from './cli-args.js';
 import type { ProgressCallback } from './progress.js';
 import { extractFromGameJson } from './rpgm/extractor.js';
 import { captureWireMetadata, detectLayout } from './rpgm/layout.js';
@@ -25,6 +25,7 @@ import {
 } from './translate/pipeline.js';
 import { DeepLProvider } from './translate/providers/deepl.js';
 import { GoogleGtxProvider } from './translate/providers/google-gtx.js';
+import { OllamaProvider } from './translate/providers/ollama.js';
 import {
   OPENAI_PROMPT_VERSION,
   OpenAICompatibleProvider,
@@ -70,38 +71,63 @@ function createProviderAndCacheKey(
   readonly keyInput: TranslationCacheKeyInput;
 } {
   const cfg = command.providerConfig;
-  if (cfg.provider === 'openai') {
-    const provider = new OpenAICompatibleProvider({
-      baseUrl: cfg.baseUrl,
-      model: cfg.model,
-      apiKey: cfg.apiKey,
-      redact,
-    });
-    return {
-      provider,
-      keyInput: {
-        provider: 'openai',
-        normalizedBaseUrl: cfg.baseUrl,
-        modelId: cfg.model,
-        promptVersion: OPENAI_PROMPT_VERSION,
-      },
-    };
+  switch (cfg.provider) {
+    case 'openai': {
+      const provider = new OpenAICompatibleProvider({
+        baseUrl: cfg.baseUrl,
+        model: cfg.model,
+        apiKey: cfg.apiKey,
+        redact,
+      });
+      return {
+        provider,
+        keyInput: {
+          provider: 'openai',
+          normalizedBaseUrl: cfg.baseUrl,
+          modelId: cfg.model,
+          promptVersion: OPENAI_PROMPT_VERSION,
+        },
+      };
+    }
+    case 'ollama': {
+      const provider = new OllamaProvider({
+        baseUrl: cfg.baseUrl,
+        model: cfg.model,
+        redact,
+      });
+      return {
+        provider,
+        keyInput: {
+          provider: 'ollama',
+          normalizedBaseUrl: cfg.baseUrl,
+          modelId: cfg.model,
+          promptVersion: OPENAI_PROMPT_VERSION,
+        },
+      };
+    }
+    case 'deepl': {
+      const provider = new DeepLProvider({
+        baseUrl: cfg.baseUrl,
+        apiKey: cfg.apiKey,
+        redact,
+      });
+      return {
+        provider,
+        keyInput: { provider: 'deepl' },
+      };
+    }
+    case 'google-gtx':
+      return {
+        provider: new GoogleGtxProvider({ redact }),
+        keyInput: { provider: 'google-gtx' },
+      };
+    default: {
+      const _exhaustive: never = cfg;
+      throw new Error(
+        `Unhandled provider: ${String((_exhaustive as { provider?: unknown }).provider)}`
+      );
+    }
   }
-  if (cfg.provider === 'deepl') {
-    const provider = new DeepLProvider({
-      baseUrl: cfg.baseUrl,
-      apiKey: cfg.apiKey,
-      redact,
-    });
-    return {
-      provider,
-      keyInput: { provider: 'deepl' },
-    };
-  }
-  return {
-    provider: new GoogleGtxProvider({ redact }),
-    keyInput: { provider: 'google-gtx' },
-  };
 }
 
 function defaultWarnStderr(msg: string): void {
@@ -122,12 +148,7 @@ export async function runTranslateAction(
 ): Promise<void> {
   deps.signal?.throwIfAborted();
 
-  const secrets: string[] = [];
-  if (command.providerConfig.provider === 'openai' && command.providerConfig.apiKey) {
-    secrets.push(command.providerConfig.apiKey);
-  } else if (command.providerConfig.provider === 'deepl') {
-    secrets.push(command.providerConfig.apiKey);
-  }
+  const secrets = collectProviderSecrets(command.providerConfig);
 
   const redact = createSecretRedactor({
     secrets,
@@ -287,8 +308,23 @@ export async function runTranslateAction(
     // Phase 3: Non-destructive sidecar staging, patch, descriptor write, and atomic promotion
     deps.progress({ percent: 85, step: 'Staging sidecar translation directory' });
 
-    const modelName =
-      command.providerConfig.provider === 'openai' ? command.providerConfig.model : undefined;
+    let modelName: string | undefined;
+    switch (command.providerConfig.provider) {
+      case 'openai':
+      case 'ollama':
+        modelName = command.providerConfig.model;
+        break;
+      case 'google-gtx':
+      case 'deepl':
+        modelName = undefined;
+        break;
+      default: {
+        const _exhaustive: never = command.providerConfig;
+        throw new Error(
+          `Unhandled provider: ${String((_exhaustive as { provider?: unknown }).provider)}`
+        );
+      }
+    }
     const labelSuffix =
       modelName !== undefined
         ? `${command.providerConfig.provider} / ${modelName}`

@@ -1,5 +1,6 @@
 import * as path from 'node:path';
 import { isLoopbackEndpoint, validateProviderBaseUrl } from './translate/endpoint-guard.js';
+import { DEFAULT_OLLAMA_BASE_URL } from './translate/providers/ollama.js';
 import {
   DEFAULT_OPENAI_BASE_URL,
   DEFAULT_OPENAI_MODEL,
@@ -10,7 +11,7 @@ import {
   sanitizeTargetLangSegment,
   TARGET_LANG_RE,
 } from './utils/lang.js';
-import { CONTROL_CHAR_RE } from './utils/validation.js';
+import { CONTROL_CHAR_RE, validateModelName } from './utils/validation.js';
 
 export class CliUsageError extends Error {
   constructor(message: string, options?: { readonly cause?: unknown }) {
@@ -28,8 +29,38 @@ export type TranslateProviderConfig =
       readonly model: string;
       readonly apiKey?: string;
     }
+  | {
+      readonly provider: 'ollama';
+      readonly baseUrl: string;
+      readonly model: string;
+    }
   | { readonly provider: 'google-gtx' }
   | { readonly provider: 'deepl'; readonly baseUrl?: string; readonly apiKey: string };
+
+/**
+ * Exhaustively extracts non-empty provider API keys for secret redaction.
+ */
+export function collectProviderSecrets(config: TranslateProviderConfig): string[] {
+  switch (config.provider) {
+    case 'openai':
+      return typeof config.apiKey === 'string' && config.apiKey.trim().length > 0
+        ? [config.apiKey]
+        : [];
+    case 'deepl':
+      return typeof config.apiKey === 'string' && config.apiKey.trim().length > 0
+        ? [config.apiKey]
+        : [];
+    case 'google-gtx':
+    case 'ollama':
+      return [];
+    default: {
+      const _exhaustive: never = config;
+      throw new Error(
+        `Unhandled provider: ${String((_exhaustive as { provider?: unknown }).provider)}`
+      );
+    }
+  }
+}
 
 export interface TranslateCommand {
   readonly kind: 'translate';
@@ -46,7 +77,6 @@ export interface TranslateCommand {
 export type CliCommand = TranslateCommand;
 
 const UNSIGNED_INT_RE = /^\d+$/;
-const MAX_MODEL_LENGTH = 1024;
 const DEFAULT_MAX_LINE_WIDTH = 52;
 const MIN_MAX_LINE_WIDTH = 20;
 const MAX_MAX_LINE_WIDTH = 200;
@@ -186,7 +216,10 @@ function parseBoundedInt(
   return parsed;
 }
 
-function validateProviderUrlOrUsageError(provider: 'openai' | 'deepl', rawUrl: string): string {
+function validateProviderUrlOrUsageError(
+  provider: 'openai' | 'ollama' | 'deepl',
+  rawUrl: string
+): string {
   try {
     return validateProviderBaseUrl(provider, rawUrl);
   } catch (err) {
@@ -202,9 +235,14 @@ function resolveProviderConfig(
   env: NodeJS.ProcessEnv
 ): TranslateProviderConfig {
   const rawProvider = flags.get('--provider');
-  if (rawProvider !== 'openai' && rawProvider !== 'google-gtx' && rawProvider !== 'deepl') {
+  if (
+    rawProvider !== 'openai' &&
+    rawProvider !== 'ollama' &&
+    rawProvider !== 'google-gtx' &&
+    rawProvider !== 'deepl'
+  ) {
     throw new CliUsageError(
-      `--provider must be one of "openai", "google-gtx", or "deepl" (got ${rawProvider === undefined ? 'missing' : `"${rawProvider}"`})`
+      `--provider must be one of "openai", "ollama", "google-gtx", or "deepl" (got ${rawProvider === undefined ? 'missing' : `"${rawProvider}"`})`
     );
   }
   const provider: ProviderId = rawProvider;
@@ -216,22 +254,44 @@ function resolveProviderConfig(
   const hasBaseUrl = flags.has('--base-url');
   const rawBaseUrl = flags.get('--base-url');
 
+  if (provider === 'ollama') {
+    const rawModel = flags.get('--model');
+    if (!flags.has('--model') || rawModel === undefined) {
+      throw new CliUsageError('--model is required for --provider ollama (e.g. "gemma4:12b")');
+    }
+    const modelCheck = validateModelName(rawModel);
+    if (!modelCheck.ok) {
+      throw new CliUsageError(
+        `--model ${modelCheck.reason} for --provider ollama (e.g. "gemma4:12b")`
+      );
+    }
+
+    let baseUrl = DEFAULT_OLLAMA_BASE_URL;
+    if (hasBaseUrl) {
+      const trimmedBaseUrl = rawBaseUrl!.trim();
+      if (trimmedBaseUrl.length === 0) {
+        throw new CliUsageError('--base-url must be a non-empty URL when provided');
+      }
+      baseUrl = validateProviderUrlOrUsageError('ollama', trimmedBaseUrl);
+    }
+
+    return {
+      provider: 'ollama',
+      baseUrl,
+      model: modelCheck.value,
+    };
+  }
+
   if (provider === 'openai') {
     const hasModel = flags.has('--model');
     const rawModel = flags.get('--model');
     let model = DEFAULT_OPENAI_MODEL;
     if (hasModel) {
-      const trimmedModel = rawModel!.trim();
-      if (trimmedModel.length === 0) {
-        throw new CliUsageError('--model must be a non-empty string when provided');
+      const modelCheck = validateModelName(rawModel);
+      if (!modelCheck.ok) {
+        throw new CliUsageError(`--model ${modelCheck.reason}`);
       }
-      if (trimmedModel.length > MAX_MODEL_LENGTH) {
-        throw new CliUsageError(`--model must be at most ${MAX_MODEL_LENGTH} characters`);
-      }
-      if (CONTROL_CHAR_RE.test(trimmedModel)) {
-        throw new CliUsageError('--model must not contain control characters');
-      }
-      model = trimmedModel;
+      model = modelCheck.value;
     }
 
     let baseUrl = DEFAULT_OPENAI_BASE_URL;

@@ -8,7 +8,7 @@ import { sha256Hex, writeFileAtomic } from './atomic-fs.js';
 
 export type TranslationCacheKeyInput =
   | {
-      readonly provider: 'openai';
+      readonly provider: 'openai' | 'ollama';
       readonly normalizedBaseUrl: string;
       readonly modelId: string;
       readonly promptVersion: string;
@@ -52,13 +52,23 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * Computes a deterministic cache model hash for the selected translation provider.
  */
 export function computeModelHash(input: TranslationCacheKeyInput): string {
-  if (input.provider === 'openai') {
-    return sha256Hex(`${input.normalizedBaseUrl}|${input.modelId}|${input.promptVersion}`).slice(
-      0,
-      12
-    );
+  switch (input.provider) {
+    case 'openai':
+    case 'ollama':
+      return sha256Hex(`${input.normalizedBaseUrl}|${input.modelId}|${input.promptVersion}`).slice(
+        0,
+        12
+      );
+    case 'google-gtx':
+    case 'deepl':
+      return 'default';
+    default: {
+      const _exhaustive: never = input;
+      throw new Error(
+        `Unhandled provider in computeModelHash: ${String((_exhaustive as { provider?: unknown }).provider)}`
+      );
+    }
   }
-  return 'default';
 }
 
 export class TranslationCache {
