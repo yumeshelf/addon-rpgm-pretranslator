@@ -34,6 +34,7 @@ export type TranslateProviderConfig =
       readonly baseUrl: string;
       readonly model: string;
     }
+  | { readonly provider: 'bergamot' }
   | { readonly provider: 'google-gtx' }
   | { readonly provider: 'deepl'; readonly baseUrl?: string; readonly apiKey: string };
 
@@ -52,6 +53,7 @@ export function collectProviderSecrets(config: TranslateProviderConfig): string[
         : [];
     case 'google-gtx':
     case 'ollama':
+    case 'bergamot':
       return [];
     default: {
       const _exhaustive: never = config;
@@ -67,6 +69,7 @@ export interface TranslateCommand {
   readonly verbosity: CliVerbosity;
   readonly gameDir: string;
   readonly addonDataDir: string;
+  readonly sharedModelsDir?: string;
   readonly targetLang: string;
   readonly sourceLang?: string;
   readonly providerConfig: TranslateProviderConfig;
@@ -87,6 +90,7 @@ const MAX_CONCURRENCY = 16;
 const VALUE_FLAGS: ReadonlySet<string> = new Set([
   '--game-dir',
   '--addon-data-dir',
+  '--shared-models-dir',
   '--target-lang',
   '--source-lang',
   '--provider',
@@ -175,8 +179,8 @@ function validateDirectoryPath(flagName: string, raw: string | undefined, envHin
   if (raw.trim().length === 0) {
     throw new CliUsageError(`${flagName} must be a non-empty directory path`);
   }
-  if (raw.includes('\0')) {
-    throw new CliUsageError(`${flagName} must not contain NUL bytes`);
+  if (raw.includes('\0') || CONTROL_CHAR_RE.test(raw)) {
+    throw new CliUsageError(`${flagName} must not contain control characters`);
   }
   const resolved = path.resolve(raw);
   if (path.parse(resolved).root === resolved) {
@@ -238,17 +242,22 @@ function resolveProviderConfig(
   if (
     rawProvider !== 'openai' &&
     rawProvider !== 'ollama' &&
+    rawProvider !== 'bergamot' &&
     rawProvider !== 'google-gtx' &&
     rawProvider !== 'deepl'
   ) {
     throw new CliUsageError(
-      `--provider must be one of "openai", "ollama", "google-gtx", or "deepl" (got ${rawProvider === undefined ? 'missing' : `"${rawProvider}"`})`
+      `--provider must be one of "openai", "ollama", "bergamot", "google-gtx", or "deepl" (got ${rawProvider === undefined ? 'missing' : `"${rawProvider}"`})`
     );
   }
   const provider: ProviderId = rawProvider;
 
   if (provider === 'google-gtx') {
     return { provider: 'google-gtx' };
+  }
+
+  if (provider === 'bergamot') {
+    return { provider: 'bergamot' };
   }
 
   const hasBaseUrl = flags.has('--base-url');
@@ -417,13 +426,23 @@ export function parseCliArgs(
     MIN_CONCURRENCY,
     MAX_CONCURRENCY
   );
+  const sharedModelsDir = flags.has('--shared-models-dir')
+    ? validateDirectoryPath('--shared-models-dir', flags.get('--shared-models-dir'))
+    : undefined;
   const providerConfig = resolveProviderConfig(flags, env);
+
+  if (providerConfig.provider === 'bergamot' && (!sourceLang || sourceLang === 'auto')) {
+    throw new CliUsageError(
+      '--source-lang is required (and cannot be "auto") for --provider bergamot because offline NMT requires knowing the source language'
+    );
+  }
 
   return {
     kind: 'translate',
     verbosity,
     gameDir,
     addonDataDir,
+    ...(sharedModelsDir !== undefined ? { sharedModelsDir } : {}),
     targetLang,
     ...(sourceLang !== undefined ? { sourceLang } : {}),
     providerConfig,

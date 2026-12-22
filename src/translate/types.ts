@@ -1,4 +1,4 @@
-export type ProviderId = 'openai' | 'ollama' | 'google-gtx' | 'deepl';
+export type ProviderId = 'openai' | 'ollama' | 'google-gtx' | 'deepl' | 'bergamot';
 
 export type ProviderBatchResult =
   | { readonly status: 'ok'; readonly translations: readonly string[] }
@@ -10,7 +10,9 @@ export type ProviderErrorCode =
   | 'TRANSIENT'
   | 'BAD_REQUEST'
   | 'SSRF_BLOCKED'
-  | 'TIMEOUT';
+  | 'TIMEOUT'
+  | 'UNSUPPORTED_LANGUAGE_PAIR'
+  | 'MODEL_VERIFICATION_FAILED';
 
 export class ProviderError extends Error {
   constructor(
@@ -38,4 +40,5 @@ export interface TranslationProvider {
       readonly signal?: AbortSignal;
     }
   ): Promise<ProviderBatchResult>;
+  readonly dispose?: () => void;
 }

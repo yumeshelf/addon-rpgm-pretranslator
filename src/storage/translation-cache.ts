@@ -5,6 +5,7 @@ import { normalizeSourceLang, sanitizeTargetLangSegment } from '../utils/lang.js
 import { assertContainedPath, computeGameHash } from '../utils/path-safety.js';
 import { FORBIDDEN_KEYS } from '../utils/validation.js';
 import { sha256Hex, writeFileAtomic } from './atomic-fs.js';
+import { SHA256_HEX_REGEX } from './bergamot-manifest.js';
 
 export type TranslationCacheKeyInput =
   | {
@@ -12,6 +13,11 @@ export type TranslationCacheKeyInput =
       readonly normalizedBaseUrl: string;
       readonly modelId: string;
       readonly promptVersion: string;
+    }
+  | {
+      readonly provider: 'bergamot';
+      readonly routeKey: string;
+      readonly modelDigest: string;
     }
   | { readonly provider: 'google-gtx' | 'deepl' };
 
@@ -59,6 +65,16 @@ export function computeModelHash(input: TranslationCacheKeyInput): string {
         0,
         12
       );
+    case 'bergamot':
+      if (!input.routeKey || input.routeKey.trim().length === 0) {
+        throw new RangeError('bergamot cache key requires a non-empty routeKey');
+      }
+      if (!SHA256_HEX_REGEX.test(input.modelDigest)) {
+        throw new RangeError(
+          'bergamot cache key requires a lowercase 64-hex SHA-256 modelDigest'
+        );
+      }
+      return sha256Hex(`${input.routeKey}|${input.modelDigest}`).slice(0, 12);
     case 'google-gtx':
     case 'deepl':
       return 'default';

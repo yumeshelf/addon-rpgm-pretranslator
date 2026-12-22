@@ -9,6 +9,14 @@ import { captureWireMetadata, detectLayout } from './rpgm/layout.js';
 import { patchGameJson } from './rpgm/patcher.js';
 import { loadMppChoiceHelpCommands } from './rpgm/plugins-config.js';
 import { writeFileAtomic } from './storage/atomic-fs.js';
+import {
+  BERGAMOT_MODEL_MANIFEST,
+  computeBergamotModelDigest,
+  normalizeLangPrimarySubtag,
+  planBergamotRoute,
+  type BergamotModelManifestEntry,
+} from './storage/bergamot-manifest.js';
+import { resolveBergamotModelDirs } from './storage/bergamot-models.js';
 import { migrateLegacyV1BackupIfPresent } from './storage/legacy-v1-migration.js';
 import {
   buildSidecarDescriptor,
@@ -23,6 +31,10 @@ import {
   type PipelineTranslationItem,
   type TranslationPipelineResult,
 } from './translate/pipeline.js';
+import {
+  createBergamotProvider,
+  type BergamotRuntimeFactory,
+} from './translate/providers/bergamot.js';
 import { DeepLProvider } from './translate/providers/deepl.js';
 import { GoogleGtxProvider } from './translate/providers/google-gtx.js';
 import { OllamaProvider } from './translate/providers/ollama.js';
@@ -30,7 +42,7 @@ import {
   OPENAI_PROMPT_VERSION,
   OpenAICompatibleProvider,
 } from './translate/providers/openai-compatible.js';
-import type { TranslationProvider } from './translate/types.js';
+import { ProviderError, type TranslationProvider } from './translate/types.js';
 import { assertContainedPath, computeGameHash, isEnoent } from './utils/path-safety.js';
 import { createSecretRedactor } from './utils/secret-redactor.js';
 
@@ -49,6 +61,11 @@ export interface TranslateActionDeps extends ActionDeps {
   readonly cacheWriteAtomicFn?: typeof writeFileAtomic;
   readonly readFileFn?: ReadFileBufferFn;
   readonly lstatFn?: (targetPath: string) => Promise<Stats>;
+  /** Internal test DI seams only; never wire to CLI flags or env vars. */
+  readonly bergamotCatalog?: readonly BergamotModelManifestEntry[];
+  readonly bergamotFetchFn?: typeof fetch;
+  readonly bergamotRuntimeFactory?: BergamotRuntimeFactory;
+  readonly nowFn?: () => number;
 }
 
 function parseSnapshotJson(relPath: string, raw: Buffer, hasBom: boolean): unknown {
@@ -63,13 +80,16 @@ function parseSnapshotJson(relPath: string, raw: Buffer, hasBom: boolean): unkno
   }
 }
 
-function createProviderAndCacheKey(
+async function createProviderAndCacheKey(
   command: TranslateCommand,
-  redact: (text: string) => string
-): {
+  redact: (text: string) => string,
+  deps: TranslateActionDeps,
+  emitWarning: (msg: string) => void
+): Promise<{
   readonly provider: TranslationProvider;
   readonly keyInput: TranslationCacheKeyInput;
-} {
+  readonly bergamotRouteKey?: string;
+}> {
   const cfg = command.providerConfig;
   switch (cfg.provider) {
     case 'openai': {
@@ -103,6 +123,75 @@ function createProviderAndCacheKey(
           modelId: cfg.model,
           promptVersion: OPENAI_PROMPT_VERSION,
         },
+      };
+    }
+    case 'bergamot': {
+      if (!command.sourceLang || command.sourceLang === 'auto') {
+        throw new ProviderError(
+          'Source language must be explicitly specified (not "auto") for offline Bergamot NMT',
+          'UNSUPPORTED_LANGUAGE_PAIR',
+          false
+        );
+      }
+      const src = normalizeLangPrimarySubtag(command.sourceLang);
+      const tgt = normalizeLangPrimarySubtag(command.targetLang);
+      if (src === tgt) {
+        throw new ProviderError(
+          `Source and target languages resolve to the same Bergamot language ("${src}"); offline NMT requires distinct source and target languages`,
+          'UNSUPPORTED_LANGUAGE_PAIR',
+          false
+        );
+      }
+
+      const catalog = deps.bergamotCatalog ?? BERGAMOT_MODEL_MANIFEST;
+      const route = planBergamotRoute(command.sourceLang, command.targetLang, [], catalog);
+      if (route.kind === 'noop') {
+        throw new ProviderError(
+          `Source and target languages resolve to the same Bergamot language ("${src}"); offline NMT requires distinct source and target languages`,
+          'UNSUPPORTED_LANGUAGE_PAIR',
+          false
+        );
+      }
+      if (route.kind === 'unsupported') {
+        throw new ProviderError(
+          `Unsupported Bergamot language pair: "${command.sourceLang}" -> "${command.targetLang}"`,
+          'UNSUPPORTED_LANGUAGE_PAIR',
+          false
+        );
+      }
+      const requiredPairs = route.kind === 'missing' ? route.requiredPairs : route.pairs;
+
+      const resolvedPairs = await resolveBergamotModelDirs({
+        pairIds: requiredPairs,
+        addonDataDir: command.addonDataDir,
+        sharedModelsDir: command.sharedModelsDir,
+        catalog,
+        fetchFn: deps.bergamotFetchFn,
+        lstatFn: deps.lstatFn,
+        warnFn: emitWarning,
+        progress: deps.progress,
+        signal: deps.signal,
+        nowFn: deps.nowFn,
+      });
+
+      const routeKey = resolvedPairs.map((item) => item.pairId).join('>');
+      const modelDigest = computeBergamotModelDigest(resolvedPairs.map((item) => item.entry));
+      const provider = await createBergamotProvider({
+        resolvedHops: resolvedPairs.map((item) => ({ pairDir: item.pairDir, entry: item.entry })),
+        runtimeFactory: deps.bergamotRuntimeFactory,
+        signal: deps.signal,
+        lstatFn: deps.lstatFn,
+        warnFn: emitWarning,
+      });
+
+      return {
+        provider,
+        keyInput: {
+          provider: 'bergamot',
+          routeKey,
+          modelDigest,
+        },
+        bergamotRouteKey: routeKey,
       };
     }
     case 'deepl': {
@@ -152,7 +241,12 @@ export async function runTranslateAction(
 
   const redact = createSecretRedactor({
     secrets,
-    sensitivePaths: [os.homedir(), command.gameDir, command.addonDataDir],
+    sensitivePaths: [
+      os.homedir(),
+      command.gameDir,
+      command.addonDataDir,
+      ...(command.sharedModelsDir ? [command.sharedModelsDir] : []),
+    ],
   });
 
   const rawWarnFn = deps.warnFn ?? defaultWarnStderr;
@@ -167,7 +261,6 @@ export async function runTranslateAction(
 
   const readFileFn: ReadFileBufferFn = deps.readFileFn ?? fs.readFile;
   const lstatFn = deps.lstatFn ?? fs.lstat;
-  const { provider, keyInput } = createProviderAndCacheKey(command, redact);
 
   deps.progress({ percent: 0, step: 'Detecting RPG Maker layout' });
   let detected = await detectLayout(command.gameDir, { lstatFn: deps.lstatFn });
@@ -212,65 +305,12 @@ export async function runTranslateAction(
     }
   }
 
-  const safeGameDataDir = detected.dataDir;
-  const sourceFiles = detected.files;
-  const choiceHelpCommands = await loadMppChoiceHelpCommands(command.gameDir, detected.layout, {
-    lstatFn: deps.lstatFn,
-    warnFn: emitWarning,
-  });
-
-  // Phase 1: Streaming read & extract from pristine game data directory (O(maxSingleFileBytes))
-  const pipelineItems: PipelineTranslationItem[] = [];
-  for (const relPath of sourceFiles) {
-    deps.signal?.throwIfAborted();
-    const candidateSrcPath = path.join(safeGameDataDir, relPath);
-    await assertContainedPath(command.gameDir, candidateSrcPath, { lstatFn: deps.lstatFn });
-    const srcStats = await lstatFn(candidateSrcPath);
-    if (srcStats.isSymbolicLink() || !srcStats.isFile()) {
-      throw new Error(`Refusing to read non-regular or symlinked RPGM data file "${relPath}"`);
-    }
-    const raw = await readFileFn(candidateSrcPath, { signal: deps.signal });
-    const hasBom = raw.length >= 3 && raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf;
-    const parsed = parseSnapshotJson(relPath, raw, hasBom);
-    const units = extractFromGameJson(relPath, parsed, { choiceHelpCommands });
-
-    for (const unit of units) {
-      const isChoice = unit.kind === 'event-choice';
-      if (unit.shield.bodyTranslatable) {
-        pipelineItems.push({
-          text: unit.shield.body.shielded,
-          expectedTokenCount: unit.shield.body.tokens.length,
-          expectedSpeakerCount: unit.shield.speakers.length,
-          isChoice,
-        });
-      }
-      for (const sp of unit.shield.speakers) {
-        pipelineItems.push({
-          text: sp.inner.shielded,
-          expectedTokenCount: sp.inner.tokens.length,
-          expectedSpeakerCount: 0,
-          isChoice,
-          isSpeaker: true,
-        });
-      }
-    }
-  }
-
-  deps.progress({
-    percent: 10,
-    step: `Extracted ${pipelineItems.length} text units from ${sourceFiles.length} files`,
-  });
-
-  // Phase 2 & Phase 3 with unconditional cache.waitForIdle() durability drain
-  const cache = new TranslationCache({
-    addonDataDir: command.addonDataDir,
-    gameDir: command.gameDir,
-    targetLang: command.targetLang,
-    sourceLang: command.sourceLang,
-    keyInput,
-    writeAtomicFn: deps.cacheWriteAtomicFn,
-    warnFn: emitWarning,
-  });
+  const { provider, keyInput, bergamotRouteKey } = await createProviderAndCacheKey(
+    command,
+    redact,
+    deps,
+    emitWarning
+  );
 
   let primaryError: unknown = undefined;
   let writtenFiles = 0;
@@ -282,131 +322,211 @@ export async function runTranslateAction(
   };
 
   try {
-    await cache.load();
-    deps.signal?.throwIfAborted();
-
-    const pipelineResult = await runTranslationPipeline(pipelineItems, {
-      provider,
-      cache,
-      targetLang: command.targetLang,
-      sourceLang: command.sourceLang,
-      concurrency: command.concurrency,
-      signal: deps.signal,
-      onProgress: (stats) => {
-        const fraction =
-          stats.total === 0 ? 1 : (stats.cached + stats.completed) / stats.total;
-        const percent = 10 + Math.floor(fraction * 75);
-        deps.progress({
-          percent,
-          step: `Translating (${stats.cached + stats.completed}/${stats.total})`,
-        });
-      },
-    });
-
-    finalStats = pipelineResult.stats;
-
-    // Phase 3: Non-destructive sidecar staging, patch, descriptor write, and atomic promotion
-    deps.progress({ percent: 85, step: 'Staging sidecar translation directory' });
-
-    let modelName: string | undefined;
-    switch (command.providerConfig.provider) {
-      case 'openai':
-      case 'ollama':
-        modelName = command.providerConfig.model;
-        break;
-      case 'google-gtx':
-      case 'deepl':
-        modelName = undefined;
-        break;
-      default: {
-        const _exhaustive: never = command.providerConfig;
-        throw new Error(
-          `Unhandled provider: ${String((_exhaustive as { provider?: unknown }).provider)}`
-        );
-      }
-    }
-    const labelSuffix =
-      modelName !== undefined
-        ? `${command.providerConfig.provider} / ${modelName}`
-        : command.providerConfig.provider;
-    const descriptor = buildSidecarDescriptor({
-      label: `${command.targetLang} (${labelSuffix})`,
-      swapTarget: detected.layout,
-      targetLang: command.targetLang,
-      sourceLang: command.sourceLang ?? 'auto',
-      provider: command.providerConfig.provider,
-      model: modelName,
-      createdAt: new Date().toISOString(),
-      redact,
-    });
-
-    const promotionResult = await stageAndPromoteSidecarDir({
-      gameDir: command.gameDir,
-      layout: detected.layout,
-      sourceDataDir: safeGameDataDir,
-      targetLang: command.targetLang,
-      descriptor,
-      signal: deps.signal,
+    const safeGameDataDir = detected.dataDir;
+    const sourceFiles = detected.files;
+    const choiceHelpCommands = await loadMppChoiceHelpCommands(command.gameDir, detected.layout, {
       lstatFn: deps.lstatFn,
       warnFn: emitWarning,
-      populateWhitelisted: async (stagingDir) => {
-        let count = 0;
-        for (let i = 0; i < sourceFiles.length; i++) {
-          const relPath = sourceFiles[i];
-          deps.signal?.throwIfAborted();
+    });
 
-          const candidateSrcPath = path.join(safeGameDataDir, relPath);
-          await assertContainedPath(command.gameDir, candidateSrcPath, { lstatFn: deps.lstatFn });
-          const srcStats = await lstatFn(candidateSrcPath);
-          if (srcStats.isSymbolicLink() || !srcStats.isFile()) {
-            throw new Error(
-              `Refusing to read non-regular or symlinked RPGM data file "${relPath}"`
-            );
-          }
+    // Phase 1: Streaming read & extract from pristine game data directory (O(maxSingleFileBytes))
+    const pipelineItems: PipelineTranslationItem[] = [];
+    for (const relPath of sourceFiles) {
+      deps.signal?.throwIfAborted();
+      const candidateSrcPath = path.join(safeGameDataDir, relPath);
+      await assertContainedPath(command.gameDir, candidateSrcPath, { lstatFn: deps.lstatFn });
+      const srcStats = await lstatFn(candidateSrcPath);
+      if (srcStats.isSymbolicLink() || !srcStats.isFile()) {
+        throw new Error(`Refusing to read non-regular or symlinked RPGM data file "${relPath}"`);
+      }
+      const raw = await readFileFn(candidateSrcPath, { signal: deps.signal });
+      const hasBom = raw.length >= 3 && raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf;
+      const parsed = parseSnapshotJson(relPath, raw, hasBom);
+      const units = extractFromGameJson(relPath, parsed, { choiceHelpCommands });
 
-          const destPath = await assertContainedPath(stagingDir, path.join(stagingDir, relPath));
-          const raw = await readFileFn(candidateSrcPath, { signal: deps.signal });
-
-          const wire = captureWireMetadata(raw);
-          const parsed = parseSnapshotJson(relPath, raw, wire.hasBom);
-          const units = extractFromGameJson(relPath, parsed, { choiceHelpCommands });
-          const patched = patchGameJson(
-            parsed,
-            units,
-            pipelineResult.translations,
-            wire,
-            command.maxLineWidth
-          );
-
-          const outputBuffer = patched.changed ? patched.buffer : raw;
-          await writeFileAtomic(destPath, outputBuffer, { signal: deps.signal });
-          count += 1;
-
-          const phase3Percent =
-            85 + Math.floor(((i + 1) / Math.max(1, sourceFiles.length)) * 14);
-          deps.progress({
-            percent: phase3Percent,
-            step: `Patched ${i + 1}/${sourceFiles.length} files`,
+      for (const unit of units) {
+        const isChoice = unit.kind === 'event-choice';
+        if (unit.shield.bodyTranslatable) {
+          pipelineItems.push({
+            text: unit.shield.body.shielded,
+            expectedTokenCount: unit.shield.body.tokens.length,
+            expectedSpeakerCount: unit.shield.speakers.length,
+            isChoice,
           });
         }
-        return count;
-      },
+        for (const sp of unit.shield.speakers) {
+          pipelineItems.push({
+            text: sp.inner.shielded,
+            expectedTokenCount: sp.inner.tokens.length,
+            expectedSpeakerCount: 0,
+            isChoice,
+            isSpeaker: true,
+          });
+        }
+      }
+    }
+
+    deps.progress({
+      percent: 10,
+      step: `Extracted ${pipelineItems.length} text units from ${sourceFiles.length} files`,
     });
-    writtenFiles = promotionResult.writtenFiles;
+
+    // Phase 2 & Phase 3 with unconditional cache.waitForIdle() durability drain
+    const cache = new TranslationCache({
+      addonDataDir: command.addonDataDir,
+      gameDir: command.gameDir,
+      targetLang: command.targetLang,
+      sourceLang: command.sourceLang,
+      keyInput,
+      writeAtomicFn: deps.cacheWriteAtomicFn,
+      warnFn: emitWarning,
+    });
+
+    try {
+      await cache.load();
+      deps.signal?.throwIfAborted();
+
+      const pipelineResult = await runTranslationPipeline(pipelineItems, {
+        provider,
+        cache,
+        targetLang: command.targetLang,
+        sourceLang: command.sourceLang,
+        concurrency: command.concurrency,
+        signal: deps.signal,
+        onProgress: (stats) => {
+          const fraction =
+            stats.total === 0 ? 1 : (stats.cached + stats.completed) / stats.total;
+          const percent = 10 + Math.floor(fraction * 75);
+          deps.progress({
+            percent,
+            step: `Translating (${stats.cached + stats.completed}/${stats.total})`,
+          });
+        },
+      });
+
+      finalStats = pipelineResult.stats;
+
+      // Phase 3: Non-destructive sidecar staging, patch, descriptor write, and atomic promotion
+      deps.progress({ percent: 85, step: 'Staging sidecar translation directory' });
+
+      let modelName: string | undefined;
+      switch (command.providerConfig.provider) {
+        case 'openai':
+        case 'ollama':
+          modelName = command.providerConfig.model;
+          break;
+        case 'bergamot':
+          modelName = bergamotRouteKey;
+          break;
+        case 'google-gtx':
+        case 'deepl':
+          modelName = undefined;
+          break;
+        default: {
+          const _exhaustive: never = command.providerConfig;
+          throw new Error(
+            `Unhandled provider: ${String((_exhaustive as { provider?: unknown }).provider)}`
+          );
+        }
+      }
+      const labelSuffix =
+        modelName !== undefined
+          ? `${command.providerConfig.provider} / ${modelName}`
+          : command.providerConfig.provider;
+      const descriptor = buildSidecarDescriptor({
+        label: `${command.targetLang} (${labelSuffix})`,
+        swapTarget: detected.layout,
+        targetLang: command.targetLang,
+        sourceLang: command.sourceLang ?? 'auto',
+        provider: command.providerConfig.provider,
+        model: modelName,
+        createdAt: new Date().toISOString(),
+        redact,
+      });
+
+      const promotionResult = await stageAndPromoteSidecarDir({
+        gameDir: command.gameDir,
+        layout: detected.layout,
+        sourceDataDir: safeGameDataDir,
+        targetLang: command.targetLang,
+        descriptor,
+        signal: deps.signal,
+        lstatFn: deps.lstatFn,
+        warnFn: emitWarning,
+        populateWhitelisted: async (stagingDir) => {
+          let count = 0;
+          for (let i = 0; i < sourceFiles.length; i++) {
+            const relPath = sourceFiles[i];
+            deps.signal?.throwIfAborted();
+
+            const candidateSrcPath = path.join(safeGameDataDir, relPath);
+            await assertContainedPath(command.gameDir, candidateSrcPath, { lstatFn: deps.lstatFn });
+            const srcStats = await lstatFn(candidateSrcPath);
+            if (srcStats.isSymbolicLink() || !srcStats.isFile()) {
+              throw new Error(
+                `Refusing to read non-regular or symlinked RPGM data file "${relPath}"`
+              );
+            }
+
+            const destPath = await assertContainedPath(stagingDir, path.join(stagingDir, relPath));
+            const raw = await readFileFn(candidateSrcPath, { signal: deps.signal });
+
+            const wire = captureWireMetadata(raw);
+            const parsed = parseSnapshotJson(relPath, raw, wire.hasBom);
+            const units = extractFromGameJson(relPath, parsed, { choiceHelpCommands });
+            const patched = patchGameJson(
+              parsed,
+              units,
+              pipelineResult.translations,
+              wire,
+              command.maxLineWidth
+            );
+
+            const outputBuffer = patched.changed ? patched.buffer : raw;
+            await writeFileAtomic(destPath, outputBuffer, { signal: deps.signal });
+            count += 1;
+
+            const phase3Percent =
+              85 + Math.floor(((i + 1) / Math.max(1, sourceFiles.length)) * 14);
+            deps.progress({
+              percent: phase3Percent,
+              step: `Patched ${i + 1}/${sourceFiles.length} files`,
+            });
+          }
+          return count;
+        },
+      });
+      writtenFiles = promotionResult.writtenFiles;
+    } catch (err) {
+      primaryError = err;
+      throw err;
+    } finally {
+      if (primaryError !== undefined) {
+        try {
+          await cache.waitForIdle();
+        } catch (secondaryErr) {
+          const detail =
+            secondaryErr instanceof Error ? secondaryErr.message : String(secondaryErr);
+          emitWarning(`Warning: failed to flush translation cache during teardown: ${detail}`);
+        }
+      } else {
+        await cache.waitForIdle();
+      }
+    }
   } catch (err) {
-    primaryError = err;
+    primaryError ??= err;
     throw err;
   } finally {
     if (primaryError !== undefined) {
       try {
-        await cache.waitForIdle();
-      } catch (secondaryErr) {
+        provider.dispose?.();
+      } catch (disposeErr) {
         const detail =
-          secondaryErr instanceof Error ? secondaryErr.message : String(secondaryErr);
-        emitWarning(`Warning: failed to flush translation cache during teardown: ${detail}`);
+          disposeErr instanceof Error ? disposeErr.message : String(disposeErr);
+        emitWarning(`Warning: failed to dispose translation provider during teardown: ${detail}`);
       }
     } else {
-      await cache.waitForIdle();
+      provider.dispose?.();
     }
   }
 

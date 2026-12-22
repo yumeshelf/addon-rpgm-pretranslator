@@ -11,6 +11,9 @@ import {
 import { createProgressReporter } from './progress.js';
 import { createSecretRedactor } from './utils/secret-redactor.js';
 
+// Test-only re-export for dist/cli.mjs default-resolution verification; never call with untrusted assetPaths.
+export { initBergamotWasmRuntime } from './translate/providers/bergamot.js';
+
 export interface FatalCrashHandlerDeps {
   readonly getRedact: () => (text: string) => string;
   readonly getVerbosity: () => CliVerbosity;
@@ -216,7 +219,12 @@ async function runMain(
     // Merge/extend (never overwrite) pre-parse secrets and sensitive paths
     const mergedSecrets = [...baseSecrets, ...collectProviderSecrets(command.providerConfig)];
 
-    const mergedPaths = [...basePaths, command.addonDataDir, command.gameDir];
+    const mergedPaths = [
+      ...basePaths,
+      command.addonDataDir,
+      command.gameDir,
+      ...(command.sharedModelsDir ? [command.sharedModelsDir] : []),
+    ];
 
     const activeRedact = createSecretRedactor({
       secrets: mergedSecrets,
