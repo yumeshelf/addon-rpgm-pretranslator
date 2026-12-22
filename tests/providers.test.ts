@@ -22,9 +22,13 @@ import {
   OllamaProvider,
 } from '../src/translate/providers/ollama.js';
 import {
+  computeMaxTokens,
   DEFAULT_OPENAI_BASE_URL,
+  MAX_OPENAI_MAX_TOKENS,
+  MIN_OPENAI_MAX_TOKENS,
   OPENAI_PROMPT_VERSION,
   OpenAICompatibleProvider,
+  TRANSLATION_BATCH_RESPONSE_FORMAT,
 } from '../src/translate/providers/openai-compatible.js';
 import {
   fetchTextWithRetry,
@@ -1313,6 +1317,107 @@ describe('OllamaProvider and failFastOnConnectionRefused', () => {
     ).rejects.toThrow(ProviderError);
     expect(negFetch).toHaveBeenCalledTimes(3);
     expect(negSleep).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('LLM dynamic max_tokens, finish_reason=length, json_schema fallback, and timeout diagnostics', () => {
+  it('scales computeMaxTokens dynamically between MIN_OPENAI_MAX_TOKENS and MAX_OPENAI_MAX_TOKENS', () => {
+    expect(computeMaxTokens(['hi'])).toBe(MIN_OPENAI_MAX_TOKENS);
+    const medium = computeMaxTokens(Array.from({ length: 20 }, () => 'abcdefghij'));
+    expect(medium).toBeGreaterThan(MIN_OPENAI_MAX_TOKENS);
+    expect(medium).toBeLessThan(MAX_OPENAI_MAX_TOKENS);
+    expect(computeMaxTokens(['a'.repeat(5_000)])).toBe(MAX_OPENAI_MAX_TOKENS);
+  });
+
+  it('returns bisect immediately when choices[0].finish_reason is length on OpenAI and Ollama', async () => {
+    const truncatedEnvelope = {
+      choices: [
+        {
+          finish_reason: 'length',
+          message: { content: JSON.stringify({ items: [{ id: 0, text: 'Ok' }] }) },
+        },
+      ],
+    };
+    const openai = new OpenAICompatibleProvider({
+      apiKey: 'sk-test',
+      fetchFn: vi.fn(async () => jsonResponse(truncatedEnvelope)),
+    });
+    const ollama = new OllamaProvider({
+      model: 'maternion/hy-mt2:1.8b',
+      fetchFn: vi.fn(async () => jsonResponse(truncatedEnvelope)),
+    });
+
+    const openaiRes = await openai.translateBatch(['テスト'], { targetLang: 'en' });
+    const ollamaRes = await ollama.translateBatch(['テスト'], { targetLang: 'en' });
+
+    expect(openaiRes.status).toBe('bisect');
+    expect(openaiRes.status === 'bisect' && openaiRes.reason).toContain('finish_reason=length');
+    expect(ollamaRes.status).toBe('bisect');
+    expect(ollamaRes.status === 'bisect' && ollamaRes.reason).toContain('finish_reason=length');
+  });
+
+  it('sends max_tokens and response_format json_schema, then disables json_schema after HTTP 400 fallback', async () => {
+    for (const kind of ['openai', 'ollama'] as const) {
+      const seenBodies: Array<Record<string, unknown>> = [];
+      let call = 0;
+      const fetchFn = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        call += 1;
+        seenBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        if (call === 1) {
+          return jsonResponse({ error: 'response_format unsupported' }, 400);
+        }
+        return jsonResponse({
+          choices: [{ message: { content: '{"items":[{"id":0,"text":"Hi"}]}' } }],
+        });
+      }) as typeof fetch;
+
+      const provider =
+        kind === 'openai'
+          ? new OpenAICompatibleProvider({ apiKey: 'sk-test', fetchFn })
+          : new OllamaProvider({ model: 'maternion/hy-mt2:1.8b', fetchFn });
+
+      const first = await provider.translateBatch(['こんにちは'], { targetLang: 'en' });
+      const second = await provider.translateBatch(['こんにちは'], { targetLang: 'en' });
+
+      expect(first).toEqual({ status: 'ok', translations: ['Hi'] });
+      expect(second).toEqual({ status: 'ok', translations: ['Hi'] });
+      expect(seenBodies).toHaveLength(3);
+      expect(seenBodies[0]['max_tokens']).toBe(computeMaxTokens(['こんにちは']));
+      expect(seenBodies[0]['response_format']).toEqual(TRANSLATION_BATCH_RESPONSE_FORMAT);
+      expect(seenBodies[1]['response_format']).toBeUndefined();
+      expect(seenBodies[2]['response_format']).toBeUndefined();
+    }
+  });
+
+  it('includes chunk size metadata in TIMEOUT error messages for OpenAI and Ollama', async () => {
+    vi.useFakeTimers();
+    const items = ['テスト1', 'テスト2'];
+    const totalChars = items.reduce((sum, s) => sum + s.length, 0);
+    const maxTokens = computeMaxTokens(items);
+
+    const openai = new OpenAICompatibleProvider({
+      apiKey: 'sk-test',
+      fetchFn: hangingFetch(),
+      retryPolicy: { maxAttempts: 1, timeoutMs: 50 },
+    });
+    const ollama = new OllamaProvider({
+      model: 'maternion/hy-mt2:1.8b',
+      fetchFn: hangingFetch(),
+      retryPolicy: { maxAttempts: 1, timeoutMs: 50 },
+    });
+
+    const pOpenAi = openai.translateBatch(items, { targetLang: 'en' }).catch((e) => e);
+    const pOllama = ollama.translateBatch(items, { targetLang: 'en' }).catch((e) => e);
+    await vi.advanceTimersByTimeAsync(50);
+
+    const errOpenAi = (await pOpenAi) as ProviderError;
+    const errOllama = (await pOllama) as ProviderError;
+    const expectedMeta = `(chunk: 2 items, ${totalChars} chars, max_tokens=${maxTokens})`;
+    expect(errOpenAi.code).toBe('TIMEOUT');
+    expect(errOpenAi.message).toContain(expectedMeta);
+    expect(errOllama.code).toBe('TIMEOUT');
+    expect(errOllama.message).toContain(expectedMeta);
+    vi.useRealTimers();
   });
 });
 
