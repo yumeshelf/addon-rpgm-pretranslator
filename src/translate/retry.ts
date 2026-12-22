@@ -27,6 +27,7 @@ export interface FetchTextWithRetryOptions<T = RetryHttpResponse> {
   readonly fetchFn?: typeof fetch;
   readonly retryPolicy?: RetryPolicyOptions;
   readonly signal?: AbortSignal;
+  readonly failFastOnConnectionRefused?: boolean;
   readonly parseResponse?: (
     res: RetryHttpResponse,
     ctx: { readonly nowMs: number; readonly maxDelayMs: number }
@@ -39,9 +40,43 @@ const DEFAULT_MAX_DELAY_MS = 60_000;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const RETRYABLE_ERROR_SNIPPET_BYTES = 4096;
+const MAX_ERROR_TRAVERSAL_DEPTH = 8;
 
 const NUMERIC_RETRY_AFTER_RE = /^-?\d+(?:\.\d+)?$/;
 const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
+
+/**
+ * Returns true iff `err` (or a nested `cause` / `AggregateError.errors` entry within
+ * `MAX_ERROR_TRAVERSAL_DEPTH` hops, cycle-safe) represents `ECONNREFUSED`.
+ */
+export function isConnectionRefusedError(err: unknown): boolean {
+  const seen = new Set<unknown>();
+  const visit = (current: unknown, depth: number): boolean => {
+    if (
+      typeof current !== 'object' ||
+      current === null ||
+      depth > MAX_ERROR_TRAVERSAL_DEPTH ||
+      seen.has(current)
+    ) {
+      return false;
+    }
+    seen.add(current);
+
+    if ('code' in current && (current as { code?: unknown }).code === 'ECONNREFUSED') {
+      return true;
+    }
+    if ('errors' in current && Array.isArray((current as { errors?: unknown }).errors)) {
+      if ((current as { errors: unknown[] }).errors.some((item) => visit(item, depth + 1))) {
+        return true;
+      }
+    }
+    if ('cause' in current && visit((current as { cause?: unknown }).cause, depth + 1)) {
+      return true;
+    }
+    return false;
+  };
+  return visit(err, 0);
+}
 
 function isRetryableHttpStatus(status: number): boolean {
   return status === 408 || status === 429 || (status >= 500 && status <= 599);
@@ -330,6 +365,10 @@ export async function fetchTextWithRetry<T = RetryHttpResponse>(
           undefined,
           { cause: err }
         );
+      } else if (options?.failFastOnConnectionRefused === true && isConnectionRefusedError(err)) {
+        throw new ProviderError('Provider connection refused', 'TRANSIENT', false, undefined, {
+          cause: err,
+        });
       } else {
         retryableError = new ProviderError(
           'Transient provider network error',

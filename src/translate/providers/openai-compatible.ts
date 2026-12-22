@@ -12,9 +12,9 @@ export const OPENAI_PROMPT_VERSION = 'v2';
 export const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1';
 export const DEFAULT_OPENAI_MODEL = 'gpt-4o-mini';
 
-const DEFAULT_OPENAI_TIMEOUT_MS = 90_000;
+export const DEFAULT_OPENAI_TIMEOUT_MS = 90_000;
 
-const SYSTEM_INSTRUCTION = [
+export const SYSTEM_INSTRUCTION = [
   `RPG Maker MV/MZ translator (prompt ${OPENAI_PROMPT_VERSION}).`,
   'Translate every item in the user JSON payload into the requested targetLang.',
   'Preserve every placeholder token (such as ⟦T0⟧, ⟦S0⟧) verbatim and do not add new control codes.',
@@ -28,13 +28,13 @@ export interface OpenAICompatibleProviderOptions extends ProviderHttpOptions {
   readonly redact?: (text: string) => string;
 }
 
-function stripMarkdownCodeFence(raw: string): string {
+export function stripMarkdownCodeFence(raw: string): string {
   const trimmed = raw.trim();
   const match = /^```(?:json)?\s*\r?\n?([\s\S]*?)\r?\n?```$/i.exec(trimmed);
   return match ? match[1].trim() : trimmed;
 }
 
-function parseOpenAiBatchContent(content: string, expectedLength: number): ProviderBatchResult {
+export function parseOpenAiBatchContent(content: string, expectedLength: number): ProviderBatchResult {
   const cleaned = stripMarkdownCodeFence(content);
   let parsed: unknown;
   try {

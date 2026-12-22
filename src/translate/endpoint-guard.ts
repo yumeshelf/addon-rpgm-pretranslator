@@ -169,10 +169,15 @@ export function validateEndpointUrl(
 
 /**
  * Single-source provider base URL validator and canonicalizer.
- * Allows loopback HTTP only for `openai` (local Ollama/LM Studio); enforces HTTPS-only for `deepl`.
+ * Allows loopback HTTP only for `openai` and `ollama`; enforces HTTPS-only for `deepl`.
  */
-export function validateProviderBaseUrl(provider: 'openai' | 'deepl', rawUrl: string): string {
-  return validateEndpointUrl(rawUrl, { allowLoopbackHttp: provider === 'openai' });
+export function validateProviderBaseUrl(
+  provider: 'openai' | 'ollama' | 'deepl',
+  rawUrl: string
+): string {
+  return validateEndpointUrl(rawUrl, {
+    allowLoopbackHttp: provider === 'openai' || provider === 'ollama',
+  });
 }
 
 /**
