@@ -38,6 +38,8 @@ Pick the largest model that fits comfortably in your GPU's VRAM.
 | :--- | :--- | :--- |
 | 2 GB | ✅ | `hf.co/pfnet/plamo-3-translate-0.8b-GGUF` |
 | 4 GB | ✅ | `maternion/hy-mt2:1.8b` |
+| 4-6 GB | ✅ | `hf.co/HauhauCS/Gemma-4-E2B-Uncensored-HauhauCS-Aggressive:Q4_K_P` |
+| 6-8 GB | ✅ | `hf.co/HauhauCS/Gemma-4-E2B-Uncensored-HauhauCS-Aggressive:Q8_K_P` |
 | 8 GB | ✅ | `eriktonon/qwen3.8-uncensored:9b` |
 | 8 GB | ✅ | `maternion/hy-mt2:7b` |
 | 8 GB | ❌ | `gemma4:e2b` |
@@ -51,7 +53,7 @@ Pick the largest model that fits comfortably in your GPU's VRAM.
 | 24 GB | ❌ | `gemma4:31b` |
 | 40-48 GB | ✅ | `huihui_ai/gemma-4-abliterated:48b` |
 
-> Note: `maternion/hy-mt2:*` and `hf.co/pfnet/plamo-3-translate-0.8b-GGUF` are dedicated translation models rather than general chat models. Their adherence to this add-on's JSON batch format (`{"items":[{"id":0,"text":"..."}]}`) may vary by model size (especially `0.8b`). Stock `gemma4:*` checkpoints carry default safety alignment and may refuse mature dialogue; use the uncensored/abliterated variants for R18 games.
+> Note: `maternion/hy-mt2:*` and `hf.co/pfnet/plamo-3-translate-0.8b-GGUF` are dedicated translation models rather than general chat models. Their adherence to this add-on's JSON batch format (`{"items":[{"id":0,"text":"..."}]}`) may vary by model size (especially `0.8b`). `HauhauCS/Gemma-4-E2B-Uncensored-HauhauCS-Aggressive` ships `K_P` quants rather than `Q4_K_M`/`Q8_0`; prefer `Q8_K_P` over `Q4_K_P` when you have spare VRAM. Stock `gemma4:*` checkpoints carry default safety alignment and may refuse mature dialogue; use the uncensored/abliterated variants for R18 games.
 
 ### Offline NMT (Low VRAM / CPU-Only)
 
