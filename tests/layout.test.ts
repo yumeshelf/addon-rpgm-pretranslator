@@ -215,7 +215,7 @@ describe('assertContainedPath', () => {
 });
 
 describe('isWhitelistedRpgmDataFile', () => {
-  it('accepts all 11 static DB JSON files and Map<digits>.json', () => {
+  it('accepts all 12 static DB JSON files and Map<digits>.json', () => {
     const valid = [
       'System.json',
       'Actors.json',
@@ -228,6 +228,7 @@ describe('isWhitelistedRpgmDataFile', () => {
       'States.json',
       'CommonEvents.json',
       'Troops.json',
+      'MapInfos.json',
       'Map001.json',
       'Map1.json',
       'Map9999.json',
@@ -250,7 +251,6 @@ describe('isWhitelistedRpgmDataFile', () => {
       'evil.js',
       'Animations.json',
       'Tilesets.json',
-      'MapInfos.json',
       'CustomPlugin.json',
       '',
     ];
@@ -278,7 +278,7 @@ describe('detectLayout', () => {
     const detected = await detectLayout(gameDir);
     expect(detected.layout).toBe('www/data');
     expect(detected.dataDir).toBe(await fs.realpath(dataDir));
-    expect(detected.files).toEqual(['Actors.json', 'Map002.json', 'System.json']);
+    expect(detected.files).toEqual(['Actors.json', 'Map002.json', 'MapInfos.json', 'System.json']);
   });
 
   it('detects MZ/MV data layout and ignores non-whitelisted files', async () => {

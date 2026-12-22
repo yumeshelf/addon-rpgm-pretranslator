@@ -1112,3 +1112,41 @@ describe('plugin-commands codec and ExtractionUnit round-trips', () => {
     }
   });
 });
+
+describe('MapInfos.json extraction and patching', () => {
+  it('extracts and patches only entry name fields while leaving structural fields intact', () => {
+    const raw = [
+      null,
+      { id: 1, name: '部屋', parentId: 0, order: 1, expanded: false, scrollX: 10, scrollY: 20 },
+      { id: 2, name: '', parentId: 1, order: 2, expanded: false, scrollX: 0, scrollY: 0 },
+    ];
+    const units = extractFromGameJson('MapInfos.json', raw);
+    expect(units).toHaveLength(1);
+    expect(units[0]).toMatchObject({ kind: 'db-field', path: [1, 'name'] });
+
+    const translations = new Map<string, string>([['部屋', 'Room']]);
+    const patched = patchGameJson(
+      raw,
+      units,
+      translations,
+      {
+        hasBom: false,
+        lineEnding: '\n',
+        indent: 2,
+      },
+      52
+    );
+    expect(patched.changed).toBe(true);
+    const out = JSON.parse(patched.buffer.toString('utf8'));
+    expect(out[1]).toEqual({
+      id: 1,
+      name: 'Room',
+      parentId: 0,
+      order: 1,
+      expanded: false,
+      scrollX: 10,
+      scrollY: 20,
+    });
+    expect(out[2]).toEqual(raw[2]);
+  });
+});

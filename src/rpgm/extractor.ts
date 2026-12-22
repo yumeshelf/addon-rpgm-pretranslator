@@ -511,6 +511,16 @@ export function extractFromGameJson(
     return units;
   }
 
+  if (fileName === 'MapInfos.json') {
+    if (!Array.isArray(parsedJson)) return units;
+    for (let i = 0; i < parsedJson.length; i++) {
+      const entry = parsedJson[i];
+      if (!isPlainRecord(entry)) continue;
+      pushDbField(units, [i, 'name'], entry['name']);
+    }
+    return units;
+  }
+
   if (DB_ROW_FILES.has(fileName)) {
     extractDbRowArray(parsedJson, units);
     return units;

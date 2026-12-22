@@ -51,6 +51,7 @@ const STATIC_WHITELISTED_DATA_FILES: ReadonlySet<string> = new Set([
   'States.json',
   'CommonEvents.json',
   'Troops.json',
+  'MapInfos.json',
 ]);
 
 const MAP_FILE_RE = /^Map\d+\.json$/;
