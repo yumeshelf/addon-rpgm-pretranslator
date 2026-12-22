@@ -73,7 +73,7 @@
       "runtime": "node",
       "entryPoint": "dist/cli.mjs",
       "downloadUrl": "https://github.com/yumeshelf/addon-rpgm-pretranslator/releases/download/v2.1.0/rpgm-pretranslator-v2.1.0.zip",
-      "sha256": "3600ed1449c93679a8f7dafc4ec0a982f1011bc38643c9be698565dc1efd20e6"
+      "sha256": "d09daee6829a03cf493e85072c21cefce0238461ab51b665d9701e0272e559da"
     }
   ],
   "credentialsSchema": [
