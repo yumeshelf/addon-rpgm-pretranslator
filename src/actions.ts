@@ -9,6 +9,7 @@ import { captureWireMetadata, detectLayout } from './rpgm/layout.js';
 import { patchGameJson } from './rpgm/patcher.js';
 import { loadMppChoiceHelpCommands } from './rpgm/plugins-config.js';
 import { writeFileAtomic } from './storage/atomic-fs.js';
+import { migrateLegacyV1BackupIfPresent } from './storage/legacy-v1-migration.js';
 import {
   buildSidecarDescriptor,
   stageAndPromoteSidecarDir,
@@ -148,13 +149,16 @@ export async function runTranslateAction(
   const { provider, keyInput } = createProviderAndCacheKey(command, redact);
 
   deps.progress({ percent: 0, step: 'Detecting RPG Maker layout' });
-  const detected = await detectLayout(command.gameDir, { lstatFn: deps.lstatFn });
+  let detected = await detectLayout(command.gameDir, { lstatFn: deps.lstatFn });
   deps.signal?.throwIfAborted();
 
   deps.progress({ percent: 2, step: 'Checking for legacy v1 backup' });
   let addonDataDirExists = true;
   try {
-    await lstatFn(command.addonDataDir);
+    const addonDataDirStats = await lstatFn(command.addonDataDir);
+    if (addonDataDirStats.isSymbolicLink() || !addonDataDirStats.isDirectory()) {
+      throw new Error('addonDataDir must be a regular directory (not a symlink or file)');
+    }
   } catch (err) {
     if (isEnoent(err)) {
       addonDataDirExists = false;
@@ -163,19 +167,26 @@ export async function runTranslateAction(
     }
   }
 
+  const previousLayout = detected.layout;
   if (addonDataDirExists) {
     const gameHash = computeGameHash(command.gameDir);
-    const candidateLegacyBackupDir = path.join(command.addonDataDir, 'backups', gameHash);
-    await assertContainedPath(command.addonDataDir, candidateLegacyBackupDir);
-    try {
-      await lstatFn(candidateLegacyBackupDir);
-      throw new Error(
-        `Legacy v1 backup detected at backups/${gameHash}/ (containing manifest.json and files/). ` +
-          `Before running v2 translate, restore the original files/*.json back into the game's data directory listed in manifest.json and remove backups/${gameHash}/.`
-      );
-    } catch (err) {
-      if (!isEnoent(err)) {
-        throw err;
+    const migration = await migrateLegacyV1BackupIfPresent({
+      gameDir: command.gameDir,
+      addonDataDir: command.addonDataDir,
+      gameHash,
+      detectedLayout: detected.layout,
+      progress: deps.progress,
+      warnFn: emitWarning,
+      signal: deps.signal,
+      lstatFn: deps.lstatFn,
+    });
+    if (migration.migrated) {
+      detected = await detectLayout(command.gameDir, { lstatFn: deps.lstatFn });
+      deps.signal?.throwIfAborted();
+      if (detected.layout !== previousLayout) {
+        throw new Error(
+          `RPG Maker layout changed unexpectedly after legacy backup restore (${previousLayout} -> ${detected.layout})`
+        );
       }
     }
   }
@@ -192,7 +203,7 @@ export async function runTranslateAction(
   for (const relPath of sourceFiles) {
     deps.signal?.throwIfAborted();
     const candidateSrcPath = path.join(safeGameDataDir, relPath);
-    await assertContainedPath(command.gameDir, candidateSrcPath);
+    await assertContainedPath(command.gameDir, candidateSrcPath, { lstatFn: deps.lstatFn });
     const srcStats = await lstatFn(candidateSrcPath);
     if (srcStats.isSymbolicLink() || !srcStats.isFile()) {
       throw new Error(`Refusing to read non-regular or symlinked RPGM data file "${relPath}"`);
@@ -309,7 +320,7 @@ export async function runTranslateAction(
           deps.signal?.throwIfAborted();
 
           const candidateSrcPath = path.join(safeGameDataDir, relPath);
-          await assertContainedPath(command.gameDir, candidateSrcPath);
+          await assertContainedPath(command.gameDir, candidateSrcPath, { lstatFn: deps.lstatFn });
           const srcStats = await lstatFn(candidateSrcPath);
           if (srcStats.isSymbolicLink() || !srcStats.isFile()) {
             throw new Error(
