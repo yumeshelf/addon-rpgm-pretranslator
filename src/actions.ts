@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { collectProviderSecrets, type TranslateCommand } from './cli-args.js';
 import type { ProgressCallback } from './progress.js';
 import { extractFromGameJson } from './rpgm/extractor.js';
+import { GlossaryCollector } from './rpgm/glossary.js';
 import { captureWireMetadata, detectLayout } from './rpgm/layout.js';
 import { patchGameJson } from './rpgm/patcher.js';
 import { loadMppChoiceHelpCommands } from './rpgm/plugins-config.js';
@@ -345,6 +346,8 @@ export async function runTranslateAction(
 
     // Phase 1: Streaming read & extract from pristine game data directory (O(maxSingleFileBytes))
     const pipelineItems: PipelineTranslationItem[] = [];
+    const glossaryCollector =
+      provider.supportsGlossary === true ? new GlossaryCollector() : null;
     for (const relPath of sourceFiles) {
       deps.signal?.throwIfAborted();
       const candidateSrcPath = path.join(safeGameDataDir, relPath);
@@ -357,6 +360,7 @@ export async function runTranslateAction(
       const hasBom = raw.length >= 3 && raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf;
       const parsed = parseSnapshotJson(relPath, raw, hasBom);
       const units = extractFromGameJson(relPath, parsed, { choiceHelpCommands });
+      glossaryCollector?.add(relPath, units);
 
       for (const unit of units) {
         const isChoice = unit.kind === 'event-choice';
@@ -406,6 +410,7 @@ export async function runTranslateAction(
         targetLang: command.targetLang,
         sourceLang: command.sourceLang,
         concurrency: command.concurrency,
+        ...(glossaryCollector !== null ? { glossaryItems: glossaryCollector.build() } : {}),
         signal: deps.signal,
         onProgress: (stats) => {
           const fraction =

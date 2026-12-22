@@ -32,11 +32,13 @@ export interface TranslationProvider {
   readonly maxItemsPerBatch: number;
   readonly maxCharsPerBatch: number;
   readonly interChunkDelayMs?: number;
+  readonly supportsGlossary?: boolean;
   translateBatch(
     items: readonly string[],
     options: {
       readonly targetLang: string;
       readonly sourceLang?: string;
+      readonly glossary?: Readonly<Record<string, string>>;
       readonly signal?: AbortSignal;
     }
   ): Promise<ProviderBatchResult>;

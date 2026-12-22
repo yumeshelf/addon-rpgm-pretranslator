@@ -79,6 +79,7 @@ function makeMockProvider(
     maxItemsPerBatch: overrides.maxItemsPerBatch ?? 10,
     maxCharsPerBatch: overrides.maxCharsPerBatch ?? 10_000,
     interChunkDelayMs: overrides.interChunkDelayMs,
+    supportsGlossary: overrides.supportsGlossary,
     translateBatch,
   };
   return { provider, translateBatch };
@@ -1080,5 +1081,115 @@ describe('runTranslationPipeline throttled cache flushing, counter invariants & 
       concurrency: 1,
     });
     expect(translateBatch2.mock.calls[0][1].sourceLang).toBeUndefined();
+  });
+
+  it('runs 2-pass glossary translation for supportsGlossary providers without double-counting or re-translating', async () => {
+    const { cache } = await makeCache();
+    const calls: Array<{ items: readonly string[]; glossary?: Readonly<Record<string, string>> }> = [];
+    const { provider } = makeMockProvider(
+      async (items, opts) => {
+        calls.push({ items, glossary: opts.glossary });
+        return {
+          status: 'ok',
+          translations: items.map((s) => {
+            if (s === 'リン') return 'Rin';
+            if (s === 'HP') return 'HP'; // unchanged -> omitted from glossary
+            return `EN:${s}`;
+          }),
+        };
+      },
+      { supportsGlossary: true }
+    );
+
+    const result = await runTranslationPipeline(
+      [makeItem('リン'), makeItem('HP'), makeItem('リンは元気')],
+      {
+        provider,
+        cache,
+        targetLang: 'en',
+        concurrency: 1,
+        glossaryItems: [makeItem('リン'), makeItem('HP')],
+      }
+    );
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0].items).toEqual(['リン', 'HP']);
+    expect(calls[0].glossary).toBeUndefined();
+    expect(calls[1].items).toEqual(['リンは元気']);
+    expect(calls[1].glossary).toEqual({ リン: 'Rin' });
+    expect(result.stats).toEqual({ total: 3, completed: 3, cached: 0, warnings: 0 });
+    expect(result.translations.get('リン')).toBe('Rin');
+    expect(result.translations.get('リンは元気')).toBe('EN:リンは元気');
+  });
+
+  it('skips Pass 1 calls when supportsGlossary is false/omitted and reuses cached glossary on resume', async () => {
+    const { cache } = await makeCache();
+    const { provider: nonGlossary, translateBatch: nonGlossarySpy } = makeMockProvider(
+      async (items) => ({
+        status: 'ok',
+        translations: items.map((s) => `EN:${s}`),
+      })
+    );
+    await runTranslationPipeline([makeItem('リン'), makeItem('おはよう')], {
+      provider: nonGlossary,
+      cache,
+      targetLang: 'en',
+      concurrency: 1,
+      glossaryItems: [makeItem('リン')],
+    });
+    expect(nonGlossarySpy).toHaveBeenCalledTimes(1);
+    expect(nonGlossarySpy.mock.calls[0][1].glossary).toBeUndefined();
+
+    // Resume: リン is already cached; only the missing line should be sent with glossary injected
+    const resumeCalls: Array<{ items: readonly string[]; glossary?: Readonly<Record<string, string>> }> = [];
+    cache.set('リン', 'Rin');
+    const { provider: resumeProvider } = makeMockProvider(
+      async (items, opts) => {
+        resumeCalls.push({ items, glossary: opts.glossary });
+        return { status: 'ok', translations: items.map((s) => `EN:${s}`) };
+      },
+      { supportsGlossary: true }
+    );
+    const resumeResult = await runTranslationPipeline(
+      [makeItem('リン'), makeItem('こんばんは')],
+      {
+        provider: resumeProvider,
+        cache,
+        targetLang: 'en',
+        concurrency: 1,
+        glossaryItems: [makeItem('リン')],
+      }
+    );
+    expect(resumeCalls).toHaveLength(1);
+    expect(resumeCalls[0].items).toEqual(['こんばんは']);
+    expect(resumeCalls[0].glossary).toEqual({ リン: 'Rin' });
+    expect(resumeResult.stats).toEqual({ total: 2, completed: 1, cached: 1, warnings: 0 });
+  });
+
+  it('aborts cleanly during Pass 1 before starting Pass 2', async () => {
+    const { cache } = await makeCache();
+    const controller = new AbortController();
+    const calls: string[][] = [];
+    const { provider } = makeMockProvider(
+      async (items) => {
+        calls.push([...items]);
+        controller.abort(new DOMException('Cancelled', 'AbortError'));
+        return { status: 'ok', translations: items.map((s) => `EN:${s}`) };
+      },
+      { supportsGlossary: true }
+    );
+
+    await expect(
+      runTranslationPipeline([makeItem('リン'), makeItem('セリフ')], {
+        provider,
+        cache,
+        targetLang: 'en',
+        concurrency: 1,
+        glossaryItems: [makeItem('リン')],
+        signal: controller.signal,
+      })
+    ).rejects.toMatchObject({ name: 'AbortError' });
+
+    expect(calls).toEqual([['リン']]);
   });
 });

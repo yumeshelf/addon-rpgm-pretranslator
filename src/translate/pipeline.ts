@@ -1,3 +1,4 @@
+import { buildGlossaryMap } from '../rpgm/glossary.js';
 import { verifyShieldedPlaceholders } from '../rpgm/token-shielder.js';
 import type { TranslationCache } from '../storage/translation-cache.js';
 import { cancellableSleep } from '../utils/sleep.js';
@@ -27,6 +28,7 @@ export interface TranslationPipelineDeps {
   readonly targetLang: string;
   readonly sourceLang?: string;
   readonly concurrency: number;
+  readonly glossaryItems?: readonly PipelineTranslationItem[];
   readonly signal?: AbortSignal;
   readonly onProgress?: (stats: TranslationPipelineResult['stats']) => void;
   readonly sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -137,37 +139,6 @@ export async function runTranslationPipeline(
   let completedCount = 0;
   let warningsCount = 0;
 
-  for (const item of uniqueItems.values()) {
-    const cached = deps.cache.get(item.text);
-    if (cached !== undefined && verifyItem(cached, item)) {
-      translations.set(item.text, cached);
-      cachedCount += 1;
-    } else {
-      misses.push(item);
-    }
-  }
-
-  if (cachedCount > 0) {
-    deps.onProgress?.({
-      total,
-      completed: 0,
-      cached: cachedCount,
-      warnings: 0,
-    });
-  }
-
-  if (misses.length === 0) {
-    return {
-      translations,
-      stats: { total, completed: 0, cached: cachedCount, warnings: 0 },
-    };
-  }
-
-  const chunks = partitionChunks(
-    misses,
-    deps.provider.maxItemsPerBatch,
-    deps.provider.maxCharsPerBatch
-  );
   const sleepFn = deps.sleepFn ?? cancellableSleep;
   const interChunkDelayMs = deps.provider.interChunkDelayMs ?? 0;
 
@@ -176,9 +147,6 @@ export async function runTranslationPipeline(
     internalController.abort(deps.signal?.reason);
   };
   deps.signal?.addEventListener('abort', onCallerAbort, { once: true });
-
-  let fatalError: unknown = undefined;
-  let nextChunkIndex = 0;
 
   const emitProgress = (): void => {
     if (internalController.signal.aborted) return;
@@ -190,93 +158,103 @@ export async function runTranslationPipeline(
     });
   };
 
-  const processChunk = async (
-    chunk: readonly PipelineTranslationItem[],
-    singleRetryAttempt: number
+  const executeBatches = async (
+    targetMisses: readonly PipelineTranslationItem[],
+    glossary: Readonly<Record<string, string>> | undefined,
+    onResolved: (item: PipelineTranslationItem, translated: string, isWarning: boolean) => void
   ): Promise<void> => {
-    if (internalController.signal.aborted) return;
+    if (targetMisses.length === 0) return;
 
-    const result = await deps.provider.translateBatch(
-      chunk.map((item) => item.text),
-      {
-        targetLang: deps.targetLang,
-        sourceLang: deps.sourceLang,
-        signal: internalController.signal,
-      }
+    const chunks = partitionChunks(
+      targetMisses,
+      deps.provider.maxItemsPerBatch,
+      deps.provider.maxCharsPerBatch
     );
+    let fatalError: unknown = undefined;
+    let nextChunkIndex = 0;
 
-    if (internalController.signal.aborted) return;
+    const processChunk = async (
+      chunk: readonly PipelineTranslationItem[],
+      singleRetryAttempt: number
+    ): Promise<void> => {
+      if (internalController.signal.aborted) return;
 
-    const needsBisect =
-      result.status === 'bisect' ||
-      result.translations.length !== chunk.length ||
-      chunk.some((item, idx) => !verifyItem(result.translations[idx], item));
+      const result = await deps.provider.translateBatch(
+        chunk.map((item) => item.text),
+        {
+          targetLang: deps.targetLang,
+          sourceLang: deps.sourceLang,
+          ...(glossary !== undefined ? { glossary } : {}),
+          signal: internalController.signal,
+        }
+      );
 
-    if (needsBisect) {
-      if (chunk.length > 1) {
-        const mid = Math.floor(chunk.length / 2);
-        await processChunk(chunk.slice(0, mid), 0);
+      if (internalController.signal.aborted) return;
+
+      const needsBisect =
+        result.status === 'bisect' ||
+        result.translations.length !== chunk.length ||
+        chunk.some((item, idx) => !verifyItem(result.translations[idx], item));
+
+      if (needsBisect) {
+        if (chunk.length > 1) {
+          const mid = Math.floor(chunk.length / 2);
+          await processChunk(chunk.slice(0, mid), 0);
+          if (internalController.signal.aborted) return;
+          await processChunk(chunk.slice(mid), 0);
+          return;
+        }
+
+        if (singleRetryAttempt === 0) {
+          await processChunk(chunk, 1);
+          return;
+        }
+
         if (internalController.signal.aborted) return;
-        await processChunk(chunk.slice(mid), 0);
-        return;
-      }
-
-      if (singleRetryAttempt === 0) {
-        await processChunk(chunk, 1);
+        const item = chunk[0];
+        onResolved(item, item.text, true);
         return;
       }
 
       if (internalController.signal.aborted) return;
-      const item = chunk[0];
-      translations.set(item.text, item.text);
-      completedCount += 1;
-      warningsCount += 1;
-      emitProgress();
-      return;
-    }
+      for (let i = 0; i < chunk.length; i++) {
+        const item = chunk[i];
+        const translated = result.translations[i];
+        deps.cache.set(item.text, translated);
+        onResolved(item, translated, false);
+      }
+      deps.cache.scheduleFlush();
+    };
 
-    if (internalController.signal.aborted) return;
-    for (let i = 0; i < chunk.length; i++) {
-      const item = chunk[i];
-      const translated = result.translations[i];
-      translations.set(item.text, translated);
-      deps.cache.set(item.text, translated);
-      completedCount += 1;
-    }
-    deps.cache.scheduleFlush();
-    emitProgress();
-  };
+    const runWorker = async (): Promise<void> => {
+      let isFirstChunk = true;
+      while (!internalController.signal.aborted) {
+        const idx = nextChunkIndex;
+        if (idx >= chunks.length) break;
+        nextChunkIndex += 1;
 
-  const runWorker = async (): Promise<void> => {
-    let isFirstChunk = true;
-    while (!internalController.signal.aborted) {
-      const idx = nextChunkIndex;
-      if (idx >= chunks.length) break;
-      nextChunkIndex += 1;
-
-      try {
-        if (!isFirstChunk && interChunkDelayMs > 0) {
-          await sleepFn(interChunkDelayMs, internalController.signal);
-          if (internalController.signal.aborted) return;
-        }
-        isFirstChunk = false;
-        await processChunk(chunks[idx], 0);
-      } catch (err) {
-        if (err instanceof ProviderError && !err.retryable) {
-          fatalError ??= err;
-          internalController.abort(err);
+        try {
+          if (!isFirstChunk && interChunkDelayMs > 0) {
+            await sleepFn(interChunkDelayMs, internalController.signal);
+            if (internalController.signal.aborted) return;
+          }
+          isFirstChunk = false;
+          await processChunk(chunks[idx], 0);
+        } catch (err) {
+          if (err instanceof ProviderError && !err.retryable) {
+            fatalError ??= err;
+            internalController.abort(err);
+            return;
+          }
+          if (!internalController.signal.aborted) {
+            fatalError ??= err;
+            internalController.abort(err);
+          }
           return;
         }
-        if (!internalController.signal.aborted) {
-          fatalError ??= err;
-          internalController.abort(err);
-        }
-        return;
       }
-    }
-  };
+    };
 
-  try {
     const workerCount = Math.min(deps.concurrency, chunks.length);
     const workers = Array.from({ length: workerCount }, () => runWorker());
     const settled = await Promise.allSettled(workers);
@@ -294,6 +272,88 @@ export async function runTranslationPipeline(
     );
     if (unexpected) {
       throw unexpected.reason;
+    }
+  };
+
+  try {
+    // Pass 1 (optional): resolve glossary terms once for glossary-capable LLM providers
+    let activeGlossary: Readonly<Record<string, string>> | undefined = undefined;
+    const freshlyTranslatedInPass1 = new Map<string, string>();
+    const pass1Warnings = new Set<string>();
+
+    if (
+      deps.provider.supportsGlossary === true &&
+      deps.glossaryItems !== undefined &&
+      deps.glossaryItems.length > 0
+    ) {
+      const uniqueGlossary = Array.from(deduplicateItems(deps.glossaryItems).values());
+      const glossaryTranslations = new Map<string, string>();
+      const glossaryMisses: PipelineTranslationItem[] = [];
+
+      for (const item of uniqueGlossary) {
+        const cached = deps.cache.get(item.text);
+        if (cached !== undefined && verifyItem(cached, item)) {
+          glossaryTranslations.set(item.text, cached);
+        } else {
+          glossaryMisses.push(item);
+        }
+      }
+
+      if (glossaryMisses.length > 0) {
+        await executeBatches(glossaryMisses, undefined, (item, translated, isWarning) => {
+          if (isWarning) {
+            pass1Warnings.add(item.text);
+            if (uniqueItems.has(item.text)) {
+              completedCount += 1;
+              warningsCount += 1;
+            }
+          } else {
+            glossaryTranslations.set(item.text, translated);
+            freshlyTranslatedInPass1.set(item.text, translated);
+            if (uniqueItems.has(item.text)) {
+              completedCount += 1;
+            }
+          }
+          emitProgress();
+        });
+      }
+
+      activeGlossary = buildGlossaryMap(uniqueGlossary, glossaryTranslations);
+    }
+
+    // Pass 2: resolve all game items with verified glossary map injected
+    for (const item of uniqueItems.values()) {
+      const fromPass1 = freshlyTranslatedInPass1.get(item.text);
+      if (fromPass1 !== undefined) {
+        translations.set(item.text, fromPass1);
+        continue;
+      }
+      if (pass1Warnings.has(item.text)) {
+        translations.set(item.text, item.text);
+        continue;
+      }
+      const cached = deps.cache.get(item.text);
+      if (cached !== undefined && verifyItem(cached, item)) {
+        translations.set(item.text, cached);
+        cachedCount += 1;
+      } else {
+        misses.push(item);
+      }
+    }
+
+    if (cachedCount > 0) {
+      emitProgress();
+    }
+
+    if (misses.length > 0) {
+      await executeBatches(misses, activeGlossary, (item, translated, isWarning) => {
+        translations.set(item.text, translated);
+        completedCount += 1;
+        if (isWarning) {
+          warningsCount += 1;
+        }
+        emitProgress();
+      });
     }
   } finally {
     deps.signal?.removeEventListener('abort', onCallerAbort);

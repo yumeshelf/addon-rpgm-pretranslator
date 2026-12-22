@@ -35,6 +35,7 @@ export class OllamaProvider implements TranslationProvider {
   readonly id = 'ollama' as const;
   readonly maxItemsPerBatch = 25;
   readonly maxCharsPerBatch = 3_500;
+  readonly supportsGlossary = true;
   readonly normalizedBaseUrl: string;
   readonly model: string;
 
@@ -72,6 +73,7 @@ export class OllamaProvider implements TranslationProvider {
     options: {
       readonly targetLang: string;
       readonly sourceLang?: string;
+      readonly glossary?: Readonly<Record<string, string>>;
       readonly signal?: AbortSignal;
     }
   ): Promise<ProviderBatchResult> {
@@ -90,6 +92,9 @@ export class OllamaProvider implements TranslationProvider {
     };
     if (safeSourceLang !== 'auto') {
       userPayloadObj['sourceLang'] = safeSourceLang;
+    }
+    if (options.glossary !== undefined && Object.keys(options.glossary).length > 0) {
+      userPayloadObj['glossary'] = options.glossary;
     }
     const userPayload = JSON.stringify(userPayloadObj);
 
