@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runTranslateAction } from '../src/actions.js';
 import {
   CliUsageError,
+  collectProviderSecrets,
   parseCliArgs,
   type TranslateCommand,
 } from '../src/cli-args.js';
@@ -1395,5 +1396,109 @@ describe('runTranslateAction plugins.js integration', () => {
       { progress: () => {}, warnFn: (msg) => quietWarnings.push(msg) }
     );
     expect(quietWarnings).toHaveLength(0);
+  });
+
+  it('expands AggregateError.errors (undici dual-stack, >4 truncation, empty AggregateError, secret redaction)', () => {
+    const secret = 'sk-agg-secret-4321';
+    const redact = createSecretRedactor({ secrets: [secret] });
+    const runFormat = (err: unknown): string => {
+      let out = '';
+      createFatalCrashHandler({
+        getRedact: () => redact,
+        getVerbosity: () => 'normal',
+        writeStderr: (c) => {
+          out += c;
+        },
+        exit: vi.fn(),
+      })(err);
+      return out;
+    };
+
+    const undiciErr = new TypeError('fetch failed', {
+      cause: new AggregateError([
+        Object.assign(new Error('connect ECONNREFUSED ::1:11434'), { code: 'ECONNREFUSED' }),
+        Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:11434'), { code: 'ECONNREFUSED' }),
+      ]),
+    });
+    const undiciOut = runFormat(undiciErr);
+    expect(undiciOut).toContain('ECONNREFUSED');
+    expect(undiciOut).toContain('127.0.0.1:11434');
+    expect(undiciOut).not.toContain('-> )');
+
+    const manyAgg = new AggregateError([
+      { code: 'E1' },
+      { code: 'E2' },
+      { code: 'E3' },
+      { code: 'E4' },
+      { code: 'E5' },
+    ]);
+    const manyOut = runFormat(manyAgg);
+    expect(manyOut).toContain('[E1]');
+    expect(manyOut).toContain('[E4]');
+    expect(manyOut).not.toContain('[E5]');
+    expect(manyOut).toContain('+1 more');
+
+    const emptyOut = runFormat(new AggregateError([]));
+    expect(emptyOut).toContain('AggregateError');
+    expect(emptyOut).not.toContain('-> )');
+
+    const secretAgg = new AggregateError([new Error(`boom ${secret}`)]);
+    const secretOut = runFormat(secretAgg);
+    expect(secretOut).toContain('[REDACTED]');
+    expect(secretOut).not.toContain(secret);
+  });
+
+  it('collectProviderSecrets covers all provider branches and strips ollama credentials', () => {
+    expect(collectProviderSecrets({ provider: 'openai', baseUrl: DEFAULT_OPENAI_BASE_URL, model: 'm', apiKey: '  sk-pad  ' })).toEqual(['  sk-pad  ']);
+    expect(collectProviderSecrets({ provider: 'openai', baseUrl: DEFAULT_OPENAI_BASE_URL, model: 'm', apiKey: '   ' })).toEqual([]);
+    expect(collectProviderSecrets({ provider: 'openai', baseUrl: DEFAULT_OPENAI_BASE_URL, model: 'm' })).toEqual([]);
+    expect(collectProviderSecrets({ provider: 'deepl', apiKey: 'dk:fx' })).toEqual(['dk:fx']);
+    expect(collectProviderSecrets({ provider: 'deepl', apiKey: '   ' })).toEqual([]);
+    expect(collectProviderSecrets({ provider: 'google-gtx' })).toEqual([]);
+    expect(collectProviderSecrets({ provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'gemma4:12b' })).toEqual([]);
+
+    // parseCliArgs rejects missing/invalid --model for ollama and ignores OPENAI_API_KEY
+    const baseArgs = ['translate', '--game-dir', path.resolve('game'), '--addon-data-dir', path.resolve('data'), '--target-lang', 'en', '--provider', 'ollama'];
+    expect(() => parseCliArgs(baseArgs, { OPENAI_API_KEY: 'sk-ignored' })).toThrow(CliUsageError);
+    expect(() => parseCliArgs([...baseArgs, '--model', '   '], { OPENAI_API_KEY: 'sk-ignored' })).toThrow(CliUsageError);
+    const parsed = parseCliArgs([...baseArgs, '--model', 'gemma4:12b'], { OPENAI_API_KEY: 'sk-ignored' });
+    expect(parsed.providerConfig.provider).toBe('ollama');
+    expect('apiKey' in parsed.providerConfig).toBe(false);
+  });
+
+  it('runs ollama translate end-to-end without Authorization header and writes provider:ollama metadata', async () => {
+    const gameDir = await makeTempDir('rpgm-ollama-game-');
+    const addonDataDir = await makeTempDir('rpgm-ollama-data-');
+    await seedMzGame(gameDir, { 'System.json': JSON.stringify({ gameTitle: '勇者' }) });
+
+    let authHeader: string | undefined = 'unset';
+    const { url } = await startMockServer((req, body, res) => {
+      authHeader = req.headers.authorization;
+      const items = parseOpenAiRequestItems(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(buildOpenAiResponse(items.map((it) => ({ id: it.id, text: 'Hero' }))));
+    });
+
+    await runTranslateAction(
+      {
+        kind: 'translate',
+        verbosity: 'normal',
+        gameDir,
+        addonDataDir,
+        targetLang: 'en',
+        providerConfig: { provider: 'ollama', baseUrl: url, model: 'gemma4:12b' },
+        maxLineWidth: 52,
+        concurrency: 1,
+      },
+      { progress: () => {} }
+    );
+
+    expect(authHeader).toBeUndefined();
+    const descriptor = JSON.parse(
+      await fs.readFile(path.join(gameDir, 'data.yumeshelf-lang-en', '.yumeshelf-item.json'), 'utf8')
+    ) as { provider?: string; model?: string; metadata?: { provider?: string; model?: string } };
+    const meta = descriptor.metadata ?? descriptor;
+    expect(meta.provider).toBe('ollama');
+    expect(meta.model).toBe('gemma4:12b');
   });
 });

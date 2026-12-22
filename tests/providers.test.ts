@@ -5,14 +5,23 @@ import { isLoopbackEndpoint, validateProviderBaseUrl } from '../src/translate/en
 import { DeepLProvider } from '../src/translate/providers/deepl.js';
 import { GoogleGtxProvider } from '../src/translate/providers/google-gtx.js';
 import {
+  DEFAULT_OLLAMA_BASE_URL,
+  OllamaProvider,
+} from '../src/translate/providers/ollama.js';
+import {
   DEFAULT_OPENAI_BASE_URL,
   OPENAI_PROMPT_VERSION,
   OpenAICompatibleProvider,
 } from '../src/translate/providers/openai-compatible.js';
-import { fetchTextWithRetry, parseRetryAfterMs } from '../src/translate/retry.js';
+import {
+  fetchTextWithRetry,
+  isConnectionRefusedError,
+  parseRetryAfterMs,
+} from '../src/translate/retry.js';
 import { ProviderError } from '../src/translate/types.js';
 import { createSecretRedactor } from '../src/utils/secret-redactor.js';
 import { MAX_SLEEP_MS } from '../src/utils/sleep.js';
+import { MAX_MODEL_LENGTH } from '../src/utils/validation.js';
 
 function jsonResponse(body: unknown, status = 200, headers?: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
@@ -841,10 +850,29 @@ describe('SSRF endpoint guard, loopback predicate, and secret redactor', () => {
       })
     );
 
-    // Loopback HTTP allowed for OpenAI, blocked for DeepL
+    // Loopback HTTP allowed for OpenAI and Ollama, blocked for DeepL
     expect(validateProviderBaseUrl('openai', 'http://127.0.0.1:11434/v1/')).toBe(
       'http://127.0.0.1:11434/v1'
     );
+    expect(validateProviderBaseUrl('ollama', 'http://127.0.0.1:11434/v1/')).toBe(
+      'http://127.0.0.1:11434/v1'
+    );
+    expect(validateProviderBaseUrl('ollama', 'https://lan-ollama.internal:11434/v1/')).toBe(
+      'https://lan-ollama.internal:11434/v1'
+    );
+    for (const blockedOllama of [
+      'http://192.168.1.10:11434/v1',
+      'http://169.254.169.254/latest/meta-data',
+      'http://0.0.0.0:11434/v1',
+      'http://[::]:11434/v1',
+      'http://[fe80::1]:11434/v1',
+      'http://[fd00:ec2::254]/v1',
+      'http://[::ffff:127.0.0.1]:11434/v1',
+    ]) {
+      expect(() => validateProviderBaseUrl('ollama', blockedOllama), blockedOllama).toThrow(
+        ProviderError
+      );
+    }
     expect(() => validateProviderBaseUrl('deepl', 'http://127.0.0.1:8080')).toThrow(ProviderError);
 
     const fetchFn = vi.fn();
@@ -1051,5 +1079,226 @@ describe('SSRF endpoint guard, loopback predicate, and secret redactor', () => {
     await deepl.translateBatch(['こんにちは'], { targetLang: 'en', sourceLang: 'ja-JP' });
     expect(deeplBodies[0]['source_lang']).toBeUndefined();
     expect(deeplBodies[1]['source_lang']).toBe('JA');
+  });
+});
+
+describe('OllamaProvider and failFastOnConnectionRefused', () => {
+  it('validates model names in constructor and never sends Authorization headers', async () => {
+    for (const badModel of [
+      '',
+      '   ',
+      'gemma\r\n4',
+      'gemma\0',
+      'gemma\u001b[31m',
+      'm'.repeat(MAX_MODEL_LENGTH + 1),
+    ]) {
+      expect(() => new OllamaProvider({ model: badModel }), badModel).toThrow(ProviderError);
+      try {
+        new OllamaProvider({ model: badModel });
+      } catch (err) {
+        expect(err).toMatchObject({ code: 'BAD_REQUEST', retryable: false });
+      }
+    }
+
+    const seenHeaders: Headers[] = [];
+    const seenUrls: string[] = [];
+    const fetchFn = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      seenUrls.push(String(url));
+      seenHeaders.push(new Headers(init?.headers));
+      return jsonResponse({
+        choices: [{ message: { content: JSON.stringify({ items: [{ id: 0, text: 'Hello' }] }) } }],
+      });
+    }) as typeof fetch;
+
+    const provider = new OllamaProvider({ model: 'gemma4:12b', fetchFn });
+    const res = await provider.translateBatch(['こんにちは'], { targetLang: 'en' });
+    expect(res).toEqual({ status: 'ok', translations: ['Hello'] });
+    expect(seenUrls[0]).toBe(`${DEFAULT_OLLAMA_BASE_URL}/chat/completions`);
+    expect(seenHeaders[0].get('authorization')).toBeNull();
+
+    // Custom https:// endpoint also never sends Authorization
+    const httpsProvider = new OllamaProvider({
+      baseUrl: 'https://lan-ollama.internal/v1',
+      model: 'gemma4:12b',
+      fetchFn,
+    });
+    await httpsProvider.translateBatch(['こんにちは'], { targetLang: 'en' });
+    expect(seenHeaders[1].get('authorization')).toBeNull();
+
+    // Malformed output returns bisect
+    const bisectProvider = new OllamaProvider({
+      model: 'gemma4:12b',
+      fetchFn: vi.fn(async () =>
+        jsonResponse({ choices: [{ message: { content: 'not json' } }] })
+      ) as typeof fetch,
+    });
+    expect(await bisectProvider.translateBatch(['こんにちは'], { targetLang: 'en' })).toMatchObject({
+      status: 'bisect',
+    });
+  });
+
+  it('redacts sentinel in 404 body/model, TIMEOUT, and connection-refused diagnostics', async () => {
+    const sentinel = 'secret-sentinel-9876';
+    const redact = createSecretRedactor({ secrets: [sentinel] });
+
+    // (a) HTTP 404 with sentinel in model and bodyText
+    const notFoundProvider = new OllamaProvider({
+      model: `model-${sentinel}`,
+      redact,
+      fetchFn: vi.fn(async () => new Response(`missing ${sentinel}`, { status: 404 })) as typeof fetch,
+    });
+    let caught404: unknown;
+    try {
+      await notFoundProvider.translateBatch(['hi'], { targetLang: 'en' });
+    } catch (err) {
+      caught404 = err;
+    }
+    expect(caught404).toBeInstanceOf(ProviderError);
+    expect(caught404).toMatchObject({ code: 'BAD_REQUEST', retryable: false });
+    expect((caught404 as Error).message).toContain('ollama pull');
+    expect((caught404 as Error).message).toContain('[REDACTED]');
+    expect((caught404 as Error).message).not.toContain(sentinel);
+
+    // (b) TIMEOUT with sentinel in model
+    const sleepFn = vi.fn(async () => {});
+    const timeoutProvider = new OllamaProvider({
+      model: `slow-${sentinel}`,
+      redact,
+      fetchFn: hangingFetch(),
+      retryPolicy: { maxAttempts: 1, timeoutMs: 25, sleepFn },
+    });
+    let caughtTimeout: unknown;
+    try {
+      await timeoutProvider.translateBatch(['hi'], { targetLang: 'en' });
+    } catch (err) {
+      caughtTimeout = err;
+    }
+    expect(caughtTimeout).toBeInstanceOf(ProviderError);
+    expect(caughtTimeout).toMatchObject({ code: 'TIMEOUT' });
+    expect((caughtTimeout as Error).message).toContain('[REDACTED]');
+    expect((caughtTimeout as Error).message).not.toContain(sentinel);
+
+    // (c) Connection refused with sentinel in baseUrl
+    const undiciErr = new TypeError('fetch failed', {
+      cause: new AggregateError([
+        Object.assign(new Error('connect ECONNREFUSED ::1:11434'), { code: 'ECONNREFUSED' }),
+        Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:11434'), { code: 'ECONNREFUSED' }),
+      ]),
+    });
+    const fetchRefused = vi.fn(async () => {
+      throw undiciErr;
+    }) as typeof fetch;
+    const refusedProvider = new OllamaProvider({
+      baseUrl: `https://${sentinel}.local:11434/v1`,
+      model: 'gemma4:12b',
+      redact,
+      fetchFn: fetchRefused,
+      retryPolicy: { maxAttempts: 3, baseDelayMs: 500, sleepFn },
+    });
+    let caughtRefused: unknown;
+    try {
+      await refusedProvider.translateBatch(['hi'], { targetLang: 'en' });
+    } catch (err) {
+      caughtRefused = err;
+    }
+    expect(caughtRefused).toBeInstanceOf(ProviderError);
+    expect(caughtRefused).toMatchObject({ code: 'TRANSIENT', retryable: false });
+    expect((caughtRefused as Error).message).toContain('Ollama');
+    expect((caughtRefused as Error).message).toContain('[REDACTED]');
+    expect((caughtRefused as Error).message).not.toContain(sentinel);
+    expect((caughtRefused as Error).cause).toBeInstanceOf(ProviderError);
+    expect(fetchRefused).toHaveBeenCalledTimes(1);
+    expect(sleepFn).not.toHaveBeenCalled();
+  });
+
+  it('handles failFastOnConnectionRefused shapes, circular/depth bounds, and negative control', async () => {
+    const shapes: Array<{ label: string; err: unknown }> = [
+      { label: 'direct code', err: Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }) },
+      { label: 'wrapped cause', err: new Error('outer', { cause: { code: 'ECONNREFUSED' } }) },
+      { label: 'flat AggregateError', err: new AggregateError([{ code: 'ECONNREFUSED' }]) },
+      {
+        label: 'undici dual-stack',
+        err: new TypeError('fetch failed', {
+          cause: new AggregateError([
+            Object.assign(new Error('connect ECONNREFUSED ::1:11434'), { code: 'ECONNREFUSED' }),
+            Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:11434'), { code: 'ECONNREFUSED' }),
+          ]),
+        }),
+      },
+    ];
+
+    for (const { label, err: original } of shapes) {
+      expect(isConnectionRefusedError(original), label).toBe(true);
+      const fetchFn = vi.fn(async () => {
+        throw original;
+      }) as typeof fetch;
+      const sleepFn = vi.fn(async () => {});
+      let caught: unknown;
+      try {
+        await fetchTextWithRetry('http://127.0.0.1:11434/v1/chat/completions', {}, {
+          fetchFn,
+          failFastOnConnectionRefused: true,
+          retryPolicy: { maxAttempts: 3, baseDelayMs: 500, sleepFn },
+        });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught, label).toBeInstanceOf(ProviderError);
+      expect(caught, label).toMatchObject({ code: 'TRANSIENT', retryable: false, cause: original });
+      expect(fetchFn, label).toHaveBeenCalledTimes(1);
+      expect(sleepFn, label).not.toHaveBeenCalled();
+    }
+
+    // Circular cause guard
+    const cyclic = new Error('cycle') as Error & { cause?: unknown };
+    cyclic.cause = cyclic;
+    expect(isConnectionRefusedError(cyclic)).toBe(false);
+    const cyclicFetch = vi.fn(async () => {
+      throw cyclic;
+    }) as typeof fetch;
+    const cyclicSleep = vi.fn(async () => {});
+    await expect(
+      fetchTextWithRetry('http://127.0.0.1:11434/v1/chat/completions', {}, {
+        fetchFn: cyclicFetch,
+        failFastOnConnectionRefused: true,
+        retryPolicy: { maxAttempts: 3, baseDelayMs: 500, sleepFn: cyclicSleep },
+      })
+    ).rejects.toThrow(ProviderError);
+    expect(cyclicFetch).toHaveBeenCalledTimes(3);
+    expect(cyclicSleep).toHaveBeenCalledTimes(2);
+
+    // Depth > MAX_ERROR_TRAVERSAL_DEPTH (depth 9)
+    let deep: Error = Object.assign(new Error('leaf'), { code: 'ECONNREFUSED' });
+    for (let i = 0; i < 9; i++) {
+      deep = new Error(`wrap-${i}`, { cause: deep });
+    }
+    expect(isConnectionRefusedError(deep)).toBe(false);
+    const deepFetch = vi.fn(async () => {
+      throw deep;
+    }) as typeof fetch;
+    const deepSleep = vi.fn(async () => {});
+    await expect(
+      fetchTextWithRetry('http://127.0.0.1:11434/v1/chat/completions', {}, {
+        fetchFn: deepFetch,
+        failFastOnConnectionRefused: true,
+        retryPolicy: { maxAttempts: 3, baseDelayMs: 500, sleepFn: deepSleep },
+      })
+    ).rejects.toThrow(ProviderError);
+    expect(deepFetch).toHaveBeenCalledTimes(3);
+    expect(deepSleep).toHaveBeenCalledTimes(2);
+
+    // Negative control: failFastOnConnectionRefused omitted still retries
+    const negFetch = vi.fn(async () => {
+      throw Object.assign(new Error('refused'), { code: 'ECONNREFUSED' });
+    }) as typeof fetch;
+    const negSleep = vi.fn(async () => {});
+    await expect(
+      fetchTextWithRetry('http://127.0.0.1:11434/v1/chat/completions', {}, {
+        fetchFn: negFetch,
+        retryPolicy: { maxAttempts: 3, baseDelayMs: 500, sleepFn: negSleep },
+      })
+    ).rejects.toThrow(ProviderError);
+    expect(negFetch).toHaveBeenCalledTimes(3);
+    expect(negSleep).toHaveBeenCalledTimes(2);
   });
 });

@@ -57,6 +57,21 @@ describe('computeModelHash and TranslationCache key/ingress validation', () => {
     expect(computeModelHash({ provider: 'google-gtx' })).toBe('default');
     expect(computeModelHash({ provider: 'deepl' })).toBe('default');
 
+    const ollamaKey: TranslationCacheKeyInput = {
+      provider: 'ollama',
+      normalizedBaseUrl: 'http://127.0.0.1:11434/v1',
+      modelId: 'gemma4:12b',
+      promptVersion: 'v2',
+    };
+    const openaiSame: TranslationCacheKeyInput = {
+      ...ollamaKey,
+      provider: 'openai',
+    };
+    const cOllama = new TranslationCache({ addonDataDir, gameDir, targetLang: 'en', keyInput: ollamaKey });
+    const cOpenai = new TranslationCache({ addonDataDir, gameDir, targetLang: 'en', keyInput: openaiSame });
+    expect(cOllama.cachePath).not.toBe(cOpenai.cachePath);
+    expect(path.basename(cOllama.cachePath)).toMatch(/^ollama-/);
+
     const c1 = new TranslationCache({ addonDataDir, gameDir, targetLang: 'en', keyInput: v1 });
     const c2 = new TranslationCache({ addonDataDir, gameDir, targetLang: 'en', keyInput: v2 });
     expect(c1.cachePath).not.toBe(c2.cachePath);
