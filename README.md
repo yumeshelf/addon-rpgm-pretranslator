@@ -36,11 +36,11 @@ Pick the largest model that fits comfortably in your GPU's VRAM.
 
 | VRAM | R18 Tolerant | Model Identifier (`ollama pull <model>`) |
 | :--- | :--- | :--- |
-| 4 GB | ❌ | `maternion/hy-mt2:1.8b` |
-| 4 GB | ❌ | `hf.co/pfnet/plamo-3-translate-0.8b-GGUF` |
+| 2 GB | ✅ | `hf.co/pfnet/plamo-3-translate-0.8b-GGUF` |
+| 4 GB | ✅ | `maternion/hy-mt2:1.8b` |
 | 8 GB | ✅ | `eriktonon/qwen3.8-uncensored:9b` |
+| 8 GB | ✅ | `maternion/hy-mt2:7b` |
 | 8 GB | ❌ | `gemma4:e2b` |
-| 8 GB | ❌ | `maternion/hy-mt2:7b` |
 | 10-12 GB | ✅ | `eriktonon/gemma4-uncensored:12b` |
 | 10-12 GB | ✅ | `hf.co/sugoitoolkit/Sugoi-14B-Ultra-GGUF:Q4_K_M` |
 | 10-12 GB | ❌ | `gemma4:12b` |
@@ -50,6 +50,8 @@ Pick the largest model that fits comfortably in your GPU's VRAM.
 | 24 GB | ✅ | `eriktonon/qwen3.8-uncensored:27b` |
 | 24 GB | ❌ | `gemma4:31b` |
 | 40-48 GB | ✅ | `huihui_ai/gemma-4-abliterated:48b` |
+
+> Note: `maternion/hy-mt2:*` and `hf.co/pfnet/plamo-3-translate-0.8b-GGUF` are dedicated translation models rather than general chat models. Their adherence to this add-on's JSON batch format (`{"items":[{"id":0,"text":"..."}]}`) may vary by model size (especially `0.8b`). Stock `gemma4:*` checkpoints carry default safety alignment and may refuse mature dialogue; use the uncensored/abliterated variants for R18 games.
 
 ### Offline NMT (Low VRAM / CPU-Only)
 
