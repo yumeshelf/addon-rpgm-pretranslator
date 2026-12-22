@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
+import type { Stats } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 
 export type RealpathFn = (targetPath: string) => Promise<string>;
+export type LstatFn = (targetPath: string) => Promise<Stats>;
 
 export function isEnoent(err: unknown): boolean {
   return (
@@ -21,13 +23,14 @@ export function isEnoent(err: unknown): boolean {
 export async function assertContainedPath(
   rootDir: string,
   candidatePath: string,
-  deps?: { readonly realpathFn?: RealpathFn }
+  deps?: { readonly realpathFn?: RealpathFn; readonly lstatFn?: LstatFn }
 ): Promise<string> {
   if (rootDir.includes('\0') || candidatePath.includes('\0')) {
     throw new Error('Path containment check failed: path contains NUL byte');
   }
 
   const realpathFn: RealpathFn = deps?.realpathFn ?? fs.realpath;
+  const lstatFn: LstatFn = deps?.lstatFn ?? fs.lstat;
   const safeRoot = await realpathFn(path.resolve(rootDir));
   const resolvedCandidate = path.resolve(candidatePath);
 
@@ -45,7 +48,7 @@ export async function assertContainedPath(
       }
 
       try {
-        const stats = await fs.lstat(current);
+        const stats = await lstatFn(current);
         if (stats.isSymbolicLink()) {
           throw new Error('Path containment check failed: dangling symbolic link detected');
         }
