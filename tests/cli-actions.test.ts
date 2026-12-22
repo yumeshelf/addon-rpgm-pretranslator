@@ -1069,10 +1069,11 @@ describe('runTranslateAction in-process streaming, security & teardown tests', (
       concurrency: 1,
     };
 
-    // (a) Existing legacy backup rejects with actionable message
+    // (a) Existing legacy backup with empty {} manifest.json fails closed and preserves backup
     await expect(runTranslateAction(cmd, { progress: () => {} })).rejects.toThrow(
-      new RegExp(`backups/${gameHash}/.*manifest\\.json.*files/`)
+      /Legacy v1 backup migration failed during Phase 1 verify/
     );
+    expect(await fs.readFile(path.join(legacyDir, 'manifest.json'), 'utf8')).toBe('{}');
     expect(httpCalls).toBe(0);
     expect(await fs.readdir(gameDir)).not.toContain('data.yumeshelf-lang-en');
     expect(await fs.readFile(path.join(dataDir, 'System.json'), 'utf8')).toBe(originalSystem);
