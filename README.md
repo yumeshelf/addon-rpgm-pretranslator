@@ -34,26 +34,25 @@ Runs translation models directly on your machine with no API fees and no text se
 
 Pick the largest model that fits comfortably in your GPU's VRAM.
 
-| VRAM | R18 Tolerant | Model Identifier (`ollama pull <model>`) |
-| :--- | :--- | :--- |
-| 2 GB | ✅ | `hf.co/pfnet/plamo-3-translate-0.8b-GGUF` |
-| 4 GB | ✅ | `maternion/hy-mt2:1.8b` |
-| 4-6 GB | ✅ | `hf.co/HauhauCS/Gemma-4-E2B-Uncensored-HauhauCS-Aggressive:Q4_K_P` |
-| 6-8 GB | ✅ | `hf.co/HauhauCS/Gemma-4-E2B-Uncensored-HauhauCS-Aggressive:Q8_K_P` |
-| 8 GB | ✅ | `eriktonon/qwen3.8-uncensored:9b` |
-| 8 GB | ✅ | `maternion/hy-mt2:7b` |
-| 8 GB | ❌ | `gemma4:e2b` |
-| 10-12 GB | ✅ | `eriktonon/gemma4-uncensored:12b` |
-| 10-12 GB | ✅ | `hf.co/sugoitoolkit/Sugoi-14B-Ultra-GGUF:Q4_K_M` |
-| 10-12 GB | ❌ | `gemma4:12b` |
-| 16-20 GB | ✅ | `eriktonon/gemma4-uncensored:26b` |
-| 16-20 GB | ❌ | `gemma4:26b` |
-| 24 GB | ✅ | `eriktonon/gemma4-uncensored:31b` |
-| 24 GB | ✅ | `eriktonon/qwen3.8-uncensored:27b` |
-| 24 GB | ❌ | `gemma4:31b` |
-| 40-48 GB | ✅ | `huihui_ai/gemma-4-abliterated:48b` |
+| VRAM | R18 Tolerant | Model Identifier (`ollama pull <model>`) | Notes |
+| :--- | :--- | :--- | :--- |
+| 4 GB | ✅ | `hf.co/lmg-anon/vntl-gemma2-2b-gguf:Q8_0` | JP→EN only; VN-finetuned (test JSON compliance first) |
+| 4-6 GB | ✅ | `hf.co/HauhauCS/Gemma-4-E2B-Uncensored-HauhauCS-Aggressive:Q4_K_P` | General multilingual; good entry point |
+| 6-8 GB | ✅ | `hf.co/HauhauCS/Gemma-4-E2B-Uncensored-HauhauCS-Aggressive:Q8_K_P` | Higher-precision quant of E2B |
+| 8 GB | ✅ | `hf.co/lmg-anon/vntl-llama3-8b-v2-gguf:Q5_K_M` | JP→EN only; VN-finetuned (test JSON compliance first) |
+| 8 GB | ✅ | `eriktonon/qwen3.8-uncensored:9b` | Strong multilingual & JSON adherence |
+| 8 GB | ✅ | `maternion/hy-mt2:7b` | Dedicated translation model (strong for CJK) |
+| 10-12 GB | ✅ | `eriktonon/gemma4-uncensored:12b` | Balanced quality/speed for R18 games |
+| 10-12 GB | ✅ | `hf.co/sugoitoolkit/Sugoi-14B-Ultra-GGUF:Q4_K_M` | JP→EN VN/eroge specialist |
+| 10-12 GB | ❌ | `gemma4:12b` | Stock Gemma 4; for SFW games |
+| 16-20 GB | ✅ | `eriktonon/gemma4-uncensored:26b` | High-quality dialogue & nuance |
+| 16-20 GB | ❌ | `gemma4:26b` | Stock Gemma 4; for SFW games |
+| 24 GB | ✅ | `eriktonon/gemma4-uncensored:31b` | Largest Gemma 4 variant for R18 |
+| 24 GB | ✅ | `eriktonon/qwen3.8-uncensored:27b` | Strong alternative for JP/ZH nuances |
+| 24 GB | ❌ | `gemma4:31b` | Stock Gemma 4; for SFW games |
+| 40-48 GB | ✅ | `huihui_ai/gemma-4-abliterated:48b` | Largest curated local model |
 
-> Note: `maternion/hy-mt2:*` and `hf.co/pfnet/plamo-3-translate-0.8b-GGUF` are dedicated translation models rather than general chat models. Their adherence to this add-on's JSON batch format (`{"items":[{"id":0,"text":"..."}]}`) may vary by model size (especially `0.8b`). `HauhauCS/Gemma-4-E2B-Uncensored-HauhauCS-Aggressive` ships `K_P` quants rather than `Q4_K_M`/`Q8_0`; prefer `Q8_K_P` over `Q4_K_P` when you have spare VRAM. Stock `gemma4:*` checkpoints carry default safety alignment and may refuse mature dialogue; use the uncensored/abliterated variants for R18 games.
+> Note: For GPUs with `<= 2 GB` VRAM, use **Bergamot (Built-in)** or **Sugoi V4** below instead of tiny local LLMs. Dedicated translation or VN-finetuned models (`maternion/hy-mt2:7b`, `lmg-anon/vntl-*`) may follow this add-on's JSON batch schema (`{"items":[{"id":0,"text":"..."}]}`) less reliably than general chat models, so test on a small game first. `HauhauCS/Gemma-4-E2B-Uncensored-HauhauCS-Aggressive` ships `K_P` quants rather than `Q4_K_M`/`Q8_0`; prefer `Q8_K_P` over `Q4_K_P` when you have spare VRAM. Stock `gemma4:*` checkpoints carry default safety alignment and may refuse mature dialogue; use the uncensored/abliterated variants for R18 games.
 
 ### Offline NMT (Low VRAM / CPU-Only)
 
