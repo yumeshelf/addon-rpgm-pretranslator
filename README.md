@@ -9,6 +9,7 @@ Pick the option that fits your hardware and whether you want to stay offline.
 | Provider | Where it runs | Cost / API key | Best for |
 | :--- | :--- | :--- | :--- |
 | **Google Translate (Free)** | Online (Google GTX) | Free, no key | Quick first try with zero setup |
+| **Google Translate V2 (Free, batchexecute)** | Online (Google Translate V2 `batchexecute`) | Free, no key | Alternative free Google Translate endpoint (`google-v2`) |
 | **Bergamot (Offline NMT)** | Your PC (CPU / WASM) | Free, no key | Offline translation on CPU-only or low-VRAM PCs (`<= 2 GB`) |
 | **Ollama (Local LLM)** | Your PC (GPU recommended) | Free, no key | Best offline/private quality and dialogue tone |
 | **OpenAI-Compatible API** | Cloud or local server (e.g. LM Studio) | Key required for remote APIs | Cloud LLMs or non-Ollama local servers |
@@ -79,8 +80,14 @@ Community JP-to-EN option (`2 GB VRAM or CPU`, R18 Tolerant: ✅). Requires an e
 ### Cloud & Other Local Servers
 
 - **Google Translate (Free) (`google-gtx`)**: No API key required. Leave **Source Language** blank for auto-detection or specify a language code (for example `ja`).
+- **Google Translate V2 (Free, batchexecute) (`google-v2`)**: No API key required. Uses Google Translate's `batchexecute` RPC endpoint (`MkEWBc`) as an alternative to `google-gtx`. Leave **Source Language** blank for auto-detection or specify a language code.
 - **OpenAI-Compatible API (`openai`)**: Set `OPENAI_API_KEY` in YumeShelf credentials for remote HTTPS endpoints. Local loopback endpoints (`http://localhost`, `http://127.0.0.1`, `http://[::1]`, such as LM Studio) do not require an API key. **OpenAI Base URL** defaults to `https://api.openai.com/v1` and **OpenAI Model** defaults to `gpt-4o-mini`.
 - **DeepL API (`deepl`)**: Set `DEEPL_API_KEY` in YumeShelf credentials. Endpoints must use HTTPS; `:fx` keys auto-select `https://api-free.deepl.com` and Pro keys auto-select `https://api.deepl.com`.
+
+### Translation Options
+
+- **Base Instructions (LLM) (`baseInstructions`)**: Optional add-on setting injected before per-run **Instructions** (`instructions`) when using **Ollama** or **OpenAI-Compatible API** (for example glossary entries, tone, or honorifics).
+- **Max Line Width (`maxLineWidth`)**: Maximum visual column width for wrapped `401` dialogue lines (`20`-`200`, default `52`).
 
 ## Troubleshooting
 
